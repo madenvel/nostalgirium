@@ -1,0 +1,257 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nostalgirium — ZX Spectrum 48K</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    margin: 0; background: #14141c; color: #cdd; font: 14px/1.5 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    display: flex; flex-direction: column; align-items: center; min-height: 100vh; gap: 14px; padding: 18px 12px;
+    -webkit-user-select: none; user-select: none;
+  }
+  h1 { font-size: 15px; letter-spacing: .18em; text-transform: uppercase; color: #e33; margin: 6px 0 0; font-weight: 700; }
+  h1 small { color: #667; letter-spacing: .1em; }
+  #screen {
+    image-rendering: pixelated;
+    width: min(96vw, 800px); height: auto; aspect-ratio: 320 / 240;
+    background: #000; border-radius: 6px;
+    box-shadow: 0 0 0 10px #1c1c26, 0 0 0 11px #33333f, 0 18px 50px rgba(0,0,0,.6);
+  }
+  #bar { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  .pill { padding: 3px 10px; border-radius: 999px; background: #1e1e28; border: 1px solid #33333f; }
+  .pill b { color: #6c6; }
+  .pill.off b { color: #c55; }
+  button {
+    font: inherit; color: #cdd; background: #23232f; border: 1px solid #3a3a48;
+    padding: 5px 14px; border-radius: 6px; cursor: pointer;
+  }
+  button:hover { background: #2c2c3a; }
+  button.active { background: #3a2a2a; border-color: #a44; color: #fbb; }
+  #help { max-width: 800px; color: #889; font-size: 12px; text-align: center; }
+  #help kbd { background: #23232f; border: 1px solid #3a3a48; border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; color: #bcd; }
+  #overlay {
+    position: fixed; inset: 0; background: rgba(10,10,16,.82); display: flex; align-items: center; justify-content: center;
+    cursor: pointer; z-index: 10; text-align: center; flex-direction: column; gap: 10px;
+  }
+  #overlay .big { font-size: 22px; color: #e33; letter-spacing: .1em; }
+</style>
+
+<h1>nostalgirium <small>ZX Spectrum 48K</small></h1>
+<canvas id="screen" width="320" height="240" tabindex="0"></canvas>
+<div id="bar">
+  <span class="pill off" id="conn">● <b>connecting…</b></span>
+  <span class="pill">video <b id="vfps">0</b> fps</span>
+  <span class="pill">audio <b id="astate">off</b></span>
+  <button id="capsBtn">CAPS SHIFT</button>
+  <button id="symBtn">SYM SHIFT</button>
+  <button id="resetBtn">Reset</button>
+  <button id="loadBtn">Load game…</button>
+  <input id="fileInput" type="file" accept=".sna,.z80,.tap" hidden>
+</div>
+<div id="help">
+  Click the screen and type. <kbd>Shift</kbd> = CAPS SHIFT · <kbd>Ctrl</kbd> = SYM SHIFT ·
+  <kbd>↑↓←→</kbd> = cursor keys / Kempston joystick · <kbd>Right&nbsp;Alt</kbd> = Kempston fire ·
+  <kbd>Backspace</kbd> = DELETE · <kbd>Enter</kbd> = ENTER.
+  Load a game with <b>Load game…</b> — most games use their own keys (check the game's
+  instructions); for a <code>.tap</code>, type <code>LOAD ""</code> after loading.
+</div>
+
+<div id="overlay"><div class="big">▶ CLICK TO START</div><div>enables sound &amp; keyboard</div></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('screen');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const connEl = document.getElementById('conn');
+  const vfpsEl = document.getElementById('vfps');
+  const astateEl = document.getElementById('astate');
+  const overlay = document.getElementById('overlay');
+
+  let cfg = null;         // config from server
+  let lut = null;         // Uint32Array palette index -> RGBA
+  let img = null;         // ImageData
+  let img32 = null;       // Uint32 view over ImageData
+  let ws = null;
+  let audioCtx = null;
+  let audioNext = 0;      // scheduling cursor
+  let audioLead = 0;      // current scheduling lead ≈ audio latency
+  let vframes = 0;
+
+  // ---- WebSocket ----
+  function connect() {
+    ws = new WebSocket(`ws://${location.host}/`);
+    ws.binaryType = 'arraybuffer';
+
+    console.log('nostalgirium: connecting to', ws.url);
+    ws.onopen = () => { setConn(true); console.log('nostalgirium: connected'); };
+    ws.onclose = () => { setConn(false); setTimeout(connect, 800); };
+    ws.onerror = (e) => { console.error('nostalgirium: websocket error', e); ws.close(); };
+
+    ws.onmessage = (ev) => {
+      try {
+        if (typeof ev.data === 'string') { onConfig(JSON.parse(ev.data)); return; }
+        const bytes = new Uint8Array(ev.data);
+        const tag = bytes[0];
+        if (tag === 0x56)      onVideo(bytes.subarray(1));          // 'V'
+        else if (tag === 0x41) onAudio(ev.data);                   // 'A'
+      } catch (err) {
+        console.error('nostalgirium: message handling failed', err);
+      }
+    };
+  }
+
+  function setConn(on) {
+    connEl.classList.toggle('off', !on);
+    connEl.innerHTML = on ? '● <b>connected</b>' : '● <b>disconnected</b>';
+  }
+
+  function onConfig(c) {
+    cfg = c;
+    canvas.width = c.width;
+    canvas.height = c.height;
+    // Build the palette-index -> packed RGBA lookup.
+    lut = new Uint32Array(16);
+    for (let i = 0; i < c.palette.length; i++) {
+      const [r, g, b] = c.palette[i];
+      lut[i] = (255 << 24) | (b << 16) | (g << 8) | r; // little-endian RGBA
+    }
+    img = ctx.createImageData(c.width, c.height);
+    img32 = new Uint32Array(img.data.buffer);
+  }
+
+  // ---- Video ----
+  function onVideo(indexed) {
+    if (!img32) return;
+    for (let i = 0; i < indexed.length; i++) img32[i] = lut[indexed[i]];
+    ctx.putImageData(img, 0, 0);
+    vframes++;
+  }
+
+  // ---- Audio (beeper) ----
+  // Each frame delivers ~20 ms of PCM. We schedule buffers back-to-back a
+  // small amount ahead of the audio clock. The lead MUST be bounded: nudge it
+  // up on underrun, and if jitter/clock-drift pushes it past MAX_LEAD, drop
+  // one buffer to bring it back down — otherwise the lead (= latency) only
+  // ever grows and creeps up to hundreds of ms.
+  const MIN_LEAD = 0.025;  // ~25 ms scheduling headroom (localhost has low jitter)
+  const MAX_LEAD = 0.07;   // cap the lead so latency can't ratchet up
+  function onAudio(arrayBuffer) {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+    if (audioNext < now + MIN_LEAD) {
+      audioNext = now + MIN_LEAD;         // underrun / first buffer
+    } else if (audioNext > now + MAX_LEAD) {
+      audioLead = audioNext - now;        // drifted too far ahead: drop this buffer
+      return;
+    }
+    // slice(1) drops the 1-byte tag AND yields a 4-byte-aligned buffer.
+    const samples = new Float32Array(arrayBuffer.slice(1));
+    const buf = audioCtx.createBuffer(1, samples.length, cfg.sampleRate);
+    buf.copyToChannel(samples, 0);
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(audioCtx.destination);
+    src.start(audioNext);
+    audioNext += buf.duration;
+    audioLead = audioNext - now;
+  }
+
+  function startAudio() {
+    if (audioCtx) return;
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    // Ask for the lowest-latency output the device/browser will give us.
+    audioCtx = new Ctx({ latencyHint: 'interactive' });
+    audioNext = audioCtx.currentTime;
+    astateEl.textContent = 'on';
+  }
+
+  // ---- Keyboard -> backend ----
+  // Use KeyboardEvent.repeat to tell OS auto-repeat apart from a genuine press:
+  //  - repeat === true  -> OS auto-repeat while a key is held. Ignore it: the
+  //    key is already "down" on the server and the Spectrum ROM/game does its
+  //    own key repeat. (Modern browsers use detectable auto-repeat, so a held
+  //    key produces repeat keydowns with NO fake keyup in between — no flicker.)
+  //  - repeat === false -> a real press, INCLUDING a fast re-press of the same
+  //    key (e.g. "ll"). Always register it, so fast typing isn't skipped.
+  const SCROLL_KEYS = new Set(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space','Tab','Backspace']);
+  const held = new Set();
+
+  function send(msg) { if (ws && ws.readyState === 1) ws.send(msg); }
+
+  window.addEventListener('keydown', (e) => {
+    if (SCROLL_KEYS.has(e.code)) e.preventDefault();
+    if (e.repeat) return;              // OS auto-repeat — guest handles repeats
+    if (held.has(e.code)) return;      // already down
+    held.add(e.code);
+    send('D:' + e.code);
+  });
+  window.addEventListener('keyup', (e) => {
+    if (!held.delete(e.code)) return;
+    send('U:' + e.code);
+  });
+  // Release everything if focus is lost, to avoid stuck keys.
+  window.addEventListener('blur', () => {
+    for (const c of held) send('U:' + c);
+    held.clear();
+  });
+
+  // ---- On-screen sticky modifiers + reset ----
+  function stickyButton(btn, code) {
+    let on = false;
+    btn.addEventListener('click', () => {
+      on = !on;
+      btn.classList.toggle('active', on);
+      send((on ? 'D:' : 'U:') + code);
+      canvas.focus();
+    });
+  }
+  stickyButton(document.getElementById('capsBtn'), 'ShiftLeft');
+  stickyButton(document.getElementById('symBtn'), 'ControlLeft');
+  document.getElementById('resetBtn').addEventListener('click', () => { send('R'); canvas.focus(); });
+
+  // ---- Load a game (.sna / .z80 / .tap) and upload it as a binary message.
+  // Tag by extension: 'S' snapshot, 'Z' z80 snapshot, 'T' tape. A .tap then
+  // loads on the next `LOAD ""` you type; snapshots resume immediately.
+  const fileInput = document.getElementById('fileInput');
+  document.getElementById('loadBtn').addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files[0];
+    if (!file || !ws || ws.readyState !== 1) return;
+    const ext = file.name.toLowerCase().split('.').pop();
+    const tag = ext === 'z80' ? 0x5A : ext === 'tap' ? 0x54 : 0x53; // 'Z' 'T' 'S'
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const msg = new Uint8Array(bytes.length + 1);
+    msg[0] = tag;
+    msg.set(bytes, 1);
+    ws.send(msg.buffer);
+    fileInput.value = '';
+    canvas.focus();
+  });
+
+  // ---- FPS / latency meter ----
+  // Shows the emulator's *measured* added audio latency = our scheduling lead
+  // plus the audio device's output buffer. Compare it to what you hear: extra
+  // perceived delay beyond this is the OS audio buffer or the game's own sound
+  // timing (which is authentic — same as real hardware), not the emulator.
+  setInterval(() => {
+    vfpsEl.textContent = vframes; vframes = 0;
+    if (audioCtx) {
+      // Show the breakdown: our scheduling lead + the browser/device output
+      // buffer (outputLatency). The latter is the browser's audio path (on
+      // PipeWire, via pipewire-pulse) — not something the emulator controls.
+      const out = audioCtx.outputLatency || audioCtx.baseLatency || 0;
+      astateEl.textContent = Math.round(audioLead * 1000) + '+' + Math.round(out * 1000) + 'ms';
+      astateEl.parentElement.title = 'scheduling lead + device outputLatency';
+    }
+  }, 1000);
+
+  // ---- Start on user gesture (required for audio) ----
+  overlay.addEventListener('click', () => {
+    startAudio();
+    overlay.style.display = 'none';
+    canvas.focus();
+  });
+  canvas.addEventListener('click', () => canvas.focus());
+
+  connect();
+})();
+</script>

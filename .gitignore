@@ -1,0 +1,15 @@
+# Rust build output
+/target
+
+# ROMs, snapshots and tapes are (potentially) copyrighted — never commit them.
+*.rom
+*.z80
+*.sna
+*.tap
+*.tzx
+*.tap.zip
+*.z80.zip
+
+# Editor / OS cruft
+*.swp
+.DS_Store

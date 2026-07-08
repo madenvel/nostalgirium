@@ -1,0 +1,24 @@
+[package]
+name = "nostalgirium"
+version = "0.1.0"
+edition = "2021"
+description = "ZX Spectrum 48K emulator backend (Z80 core + ULA), streaming video/audio over WebSocket."
+license = "MIT"
+repository = "https://github.com/madenvel/nostalgirium"
+readme = "README.md"
+keywords = ["zx-spectrum", "emulator", "z80", "retro", "websocket"]
+categories = ["emulators"]
+
+[[bin]]
+name = "nostalgirium"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# Intentionally zero dependencies: std-only so the whole thing builds offline
+# with a plain `cargo build --release` and produces a single self-contained binary.
+[dependencies]
