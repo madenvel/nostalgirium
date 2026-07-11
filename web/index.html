@@ -41,6 +41,9 @@
   <span class="pill off" id="conn">● <b>connecting…</b></span>
   <span class="pill">video <b id="vfps">0</b> fps</span>
   <span class="pill">audio <b id="astate">off</b></span>
+  <span class="pill">vol <input id="volSlider" type="range" min="0" max="100" value="100"
+    style="width:90px; vertical-align:middle; accent-color:#e33;"
+    title="overall output volume"></span>
   <button id="capsBtn">CAPS SHIFT</button>
   <button id="symBtn">SYM SHIFT</button>
   <button id="resetBtn">Reset</button>
@@ -113,6 +116,10 @@
     document.title = 'nostalgirium — ' + model;
     document.getElementById('modelBtn').textContent =
       'Switch to ' + (c.model === '128K' ? '48K' : '128K');
+    // Sync the volume slider — but never yank it mid-drag.
+    if (typeof c.volume === 'number' && !volSlider.matches(':active')) {
+      volSlider.value = c.volume;
+    }
     canvas.width = c.width;
     canvas.height = c.height;
     // Build the palette-index -> packed RGBA lookup.
@@ -220,6 +227,11 @@
     send('M:' + (cfg.model === '128K' ? '48' : '128'));
     canvas.focus();
   });
+
+  // ---- Volume slider: the backend scales its final mix (V:<0-100>).
+  const volSlider = document.getElementById('volSlider');
+  volSlider.addEventListener('input', () => send('V:' + volSlider.value));
+  volSlider.addEventListener('change', () => canvas.focus()); // give keys back
 
   // ---- Load a game (.sna / .z80 / .tap) and upload it as a binary message.
   // Tag by extension: 'S' snapshot, 'Z' z80 snapshot, 'T' tape. A .tap then

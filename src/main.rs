@@ -421,9 +421,11 @@ fn ensure_model(
     match roms.get(want) {
         Some(rom) => {
             eprintln!("[model] switching to ZX Spectrum {}", want.name());
+            let volume = spec.volume();
             *spec = Spectrum::new(rom, want);
             spec.board.set_trap_enabled(!tape_realtime);
-            bc.publish_config(&machine::config_json(want));
+            spec.set_volume(volume);
+            bc.publish_config(&machine::config_json(want, spec.volume()));
             *frame_dur = Duration::from_nanos(want.frame_duration_ns());
             true
         }
@@ -447,7 +449,7 @@ fn emulator_loop(
 ) {
     let mut spec = Spectrum::new(roms.get(model).expect("ROM presence checked at startup"), model);
     spec.board.set_trap_enabled(!tape_realtime);
-    bc.publish_config(&machine::config_json(model));
+    bc.publish_config(&machine::config_json(model, spec.volume()));
 
     if let Some((kind, data)) = startup {
         // Let the ROM initialise the system before we touch it (the 128K
@@ -496,6 +498,11 @@ fn emulator_loop(
                 machine::Input::SetModel(m) => {
                     // Cold boot into the requested machine (no-op if already it).
                     ensure_model(&mut spec, m, &roms, &bc, &mut frame_dur, tape_realtime);
+                }
+                machine::Input::SetVolume(p) => {
+                    spec.set_volume(p);
+                    // Re-announce so every client's slider tracks the value.
+                    bc.publish_config(&machine::config_json(spec.model(), spec.volume()));
                 }
             }
         }
@@ -667,7 +674,22 @@ fn aytest() {
     println!("AY tone A: {} zero crossings over {} frames (expect ≈{}) {}",
         crossings, FRAMES, expect, if cross_ok { "OK" } else { "FAIL" });
     println!("AY level: rms {:.4} {}", rms, if rms_ok { "OK" } else { "FAIL" });
-    println!("AY: {}", if cross_ok && rms_ok { "ALL OK" } else { "FAILURES" });
+    // Volume control: 50 % maps to 0.25 amplitude (squared taper).
+    spec.set_volume(50);
+    spec.run_frame();
+    let mut sumsq2 = 0f64;
+    let mut n2 = 0u32;
+    for _ in 0..FRAMES {
+        let fr = spec.run_frame();
+        for &s in &fr.audio {
+            sumsq2 += (s as f64) * (s as f64);
+            n2 += 1;
+        }
+    }
+    let ratio = (sumsq2 / n2 as f64).sqrt() / rms;
+    let vol_ok = (0.2..=0.3).contains(&ratio);
+    println!("volume 50%: rms ratio {:.3} (expect ≈0.25) {}", ratio, if vol_ok { "OK" } else { "FAIL" });
+    println!("AY: {}", if cross_ok && rms_ok && vol_ok { "ALL OK" } else { "FAILURES" });
 }
 
 /// Type a BASIC line via the keyboard matrix and confirm it executes,

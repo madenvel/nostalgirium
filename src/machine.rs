@@ -107,7 +107,7 @@ pub const PALETTE: [[u8; 3]; 16] = {
 };
 
 /// The JSON "config" message describing the stream to a client.
-pub fn config_json(model: Model) -> String {
+pub fn config_json(model: Model, volume: u8) -> String {
     let mut palette = String::from("[");
     for (i, c) in PALETTE.iter().enumerate() {
         if i > 0 {
@@ -117,13 +117,14 @@ pub fn config_json(model: Model) -> String {
     }
     palette.push(']');
     format!(
-        "{{\"type\":\"config\",\"model\":\"{}\",\"width\":{},\"height\":{},\"fps\":{:.4},\"sampleRate\":{:.2},\"samplesPerFrame\":{},\"palette\":{}}}",
+        "{{\"type\":\"config\",\"model\":\"{}\",\"width\":{},\"height\":{},\"fps\":{:.4},\"sampleRate\":{:.2},\"samplesPerFrame\":{},\"volume\":{},\"palette\":{}}}",
         model.name(),
         WIDTH,
         HEIGHT,
         model.fps(),
         model.audio_rate(),
         SAMPLES_PER_FRAME,
+        volume,
         palette
     )
 }
@@ -144,6 +145,8 @@ pub enum Input {
     TapeToggle,
     /// Cold-boot as the given machine model.
     SetModel(Model),
+    /// Set the overall output volume (0..=100 %).
+    SetVolume(u8),
     Reset,
 }
 
@@ -894,6 +897,10 @@ pub struct Spectrum {
     /// DC-blocker state (previous input/output sample), kept across frames.
     dc_x: f32,
     dc_y: f32,
+    /// Output volume in percent, and the amplitude it maps to (squared
+    /// taper, so half slider ≈ -12 dB — closer to perceived loudness).
+    volume: u8,
+    vol_amp: f32,
 }
 
 impl Spectrum {
@@ -908,7 +915,19 @@ impl Spectrum {
             audio: vec![0f32; SAMPLES_PER_FRAME],
             dc_x: 0.0,
             dc_y: 0.0,
+            volume: 100,
+            vol_amp: 1.0,
         }
+    }
+
+    pub fn set_volume(&mut self, percent: u8) {
+        self.volume = percent.min(100);
+        let f = self.volume as f32 / 100.0;
+        self.vol_amp = f * f;
+    }
+
+    pub fn volume(&self) -> u8 {
+        self.volume
     }
 
     pub fn model(&self) -> Model {
@@ -1189,12 +1208,13 @@ impl Spectrum {
         }
         // One-pole DC blocker over the final mix: the idle beeper level and
         // the unipolar AY both carry DC. ~10 Hz cutoff — inaudible droop.
+        // The volume scale applies last, to everything.
         for s in self.audio.iter_mut() {
             let x = *s;
             let y = x - self.dc_x + 0.9985 * self.dc_y;
             self.dc_x = x;
             self.dc_y = y;
-            *s = y;
+            *s = y * self.vol_amp;
         }
         self.board.end_frame_keys();
         self.board.tape_frame_end();

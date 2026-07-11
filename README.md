@@ -137,7 +137,7 @@ which nudges `fps`/`sampleRate`):
 ```json
 { "type": "config", "model": "48K", "width": 320, "height": 240,
   "fps": 50.0801, "sampleRate": 44120.59, "samplesPerFrame": 881,
-  "palette": [[0,0,0],[0,0,205], …16 RGB triples… ] }
+  "volume": 100, "palette": [[0,0,0],[0,0,205], …16 RGB triples… ] }
 ```
 
 Then, every frame, two **binary** messages (first byte = type tag):
@@ -157,6 +157,7 @@ Client → server messages:
 | `R` | text | reset the machine (also rewinds the tape) |
 | `TAPE` | text | start/pause real-time tape playback |
 | `M:48` / `M:128` | text | cold-boot as the 48K / 128K machine (128K needs its ROM); the config is re-sent |
+| `V:<0-100>` | text | overall output volume, percent (squared taper); applied to the emulator's final mix and re-announced via the config, so all clients' sliders stay in sync |
 | `S`+bytes | binary | upload a `.SNA` snapshot to load |
 | `Z`+bytes | binary | upload a `.Z80` snapshot to load |
 | `T`+bytes | binary | insert a `.TAP` tape (loads on next `LOAD ""`) |
