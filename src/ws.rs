@@ -393,6 +393,8 @@ fn parse_input(s: &str) -> Option<Input> {
         Some(Input::SetModel(Model::Spectrum48))
     } else if s == "M:128" {
         Some(Input::SetModel(Model::Spectrum128))
+    } else if let Some(v) = s.strip_prefix("V:") {
+        v.parse::<u32>().ok().map(|v| Input::SetVolume(v.min(100) as u8))
     } else if let Some(code) = s.strip_prefix("D:") {
         Some(Input::Key(code.to_string(), true))
     } else if let Some(code) = s.strip_prefix("U:") {
