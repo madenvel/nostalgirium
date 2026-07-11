@@ -257,12 +257,16 @@ fn main() {
         return;
     }
 
-    // Headless TAP test: boot, insert tape, auto-type LOAD "", show result.
+    // Headless TAP test: boot, insert tape, auto-start loading (48K: type
+    // LOAD ""; 128K with --model 128: ENTER on the boot menu's Tape Loader),
+    // show the result.
     if let Some(i) = args.iter().position(|a| a == "--taptest") {
         let path = args.get(i + 1).expect("--taptest needs a path");
         let data = std::fs::read(path).expect("read tap");
-        let mut spec = Spectrum::new(&rom, Model::Spectrum48);
-        for _ in 0..80 {
+        let m_rom = if model == Model::Spectrum128 { require_128(&roms).to_vec() } else { rom.clone() };
+        let mut spec = Spectrum::new(&m_rom, model);
+        let boot = if model == Model::Spectrum128 { 200 } else { 80 };
+        for _ in 0..boot {
             spec.run_frame();
         }
         match spec.load_tap(&data) {
@@ -293,8 +297,9 @@ fn main() {
             .skip_while(|a| *a != "--selftest")
             .nth(1)
             .and_then(|s| s.parse().ok())
-            .unwrap_or(150);
-        selftest(&rom, frames);
+            .unwrap_or(if model == Model::Spectrum128 { 250 } else { 150 });
+        let m_rom = if model == Model::Spectrum128 { require_128(&roms).to_vec() } else { rom.clone() };
+        selftest(&m_rom, model, frames);
         return;
     }
 
@@ -805,8 +810,8 @@ fn print_screen(fb: &[u8]) {
 
 /// Headless boot check: run N frames and print the screen as ASCII art plus
 /// some statistics, so the emulator can be validated without a browser.
-fn selftest(rom: &[u8], frames: u64) {
-    let mut spec = Spectrum::new(rom, Model::Spectrum48);
+fn selftest(rom: &[u8], model: Model, frames: u64) {
+    let mut spec = Spectrum::new(rom, model);
     let mut last = None;
     for _ in 0..frames {
         last = Some(spec.run_frame());
