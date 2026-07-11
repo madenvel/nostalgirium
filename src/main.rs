@@ -118,6 +118,11 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--bordertest") {
+        bordertest();
+        return;
+    }
+
     // Headless snapshot test: --loadtest <file.sna|file.z80>
     if let Some(i) = args.iter().position(|a| a == "--loadtest" || a == "--snatest") {
         let path = args.get(i + 1).expect("--loadtest needs a path");
@@ -506,6 +511,38 @@ fn banktest() {
         println!("  bank {}: {:02X} (want {:02X}) {}", bank, got, want, if pass { "OK" } else { "FAIL" });
     }
     println!("128K banking + paging lock: {}", if ok { "ALL OK" } else { "FAILURES" });
+}
+
+/// Headless mid-scanline border check: a tight loop flips the border
+/// between blue and red every ~24 T-states (≈48 pixels), so a single
+/// border scanline must show both colours.
+fn bordertest() {
+    let mut spec = Spectrum::new(&[], Model::Spectrum48);
+    #[rustfmt::skip]
+    let prog: &[u8] = &[
+        0x3E, 0x01,             // ld a,1
+        0xD3, 0xFE,             // out (0xFE),a    ; blue
+        0x3E, 0x02,             // ld a,2
+        0xD3, 0xFE,             // out (0xFE),a    ; red
+        0x18, 0xF6,             // jr loop
+    ];
+    for (i, &b) in prog.iter().enumerate() {
+        spec.board.poke(0x8000 + i as u16, b);
+    }
+    spec.cpu.pc = 0x8000;
+    spec.run_frame();
+    let frame = spec.run_frame();
+    // Row 0 is pure border: count colour runs across it.
+    let row = &frame.video[0..WIDTH];
+    let runs = 1 + row.windows(2).filter(|w| w[0] != w[1]).count();
+    let blue = row.iter().filter(|&&p| p == 1).count();
+    let red = row.iter().filter(|&&p| p == 2).count();
+    let ok = runs >= 4 && blue > 0 && red > 0;
+    println!(
+        "border row 0: {} colour runs, {} blue px, {} red px {}",
+        runs, blue, red, if ok { "OK" } else { "FAIL" }
+    );
+    println!("mid-scanline border: {}", if ok { "ALL OK" } else { "FAILURES" });
 }
 
 /// Headless AY check: program the chip for a ~438 Hz square wave on

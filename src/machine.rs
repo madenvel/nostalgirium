@@ -438,28 +438,26 @@ impl Board {
         t.clamp(0, self.model.frame_ts() as i64 - 1) as u64
     }
 
-    fn border_at(&self, t: u64) -> u8 {
-        let mut col = self.border;
-        for &(ts, c) in &self.border_events {
-            if ts <= t {
-                col = c;
-            } else {
-                break;
-            }
-        }
-        col
-    }
-
     /// Render the frame into a palette-indexed buffer (one byte 0..=15 per
     /// pixel). `flash` selects the flash phase (ink/paper swapped).
     pub fn render_indexed(&self, out: &mut [u8], flash: bool) {
         debug_assert_eq!(out.len(), WIDTH * HEIGHT);
-        // Border first.
+        // Border first, at mid-scanline resolution: the ULA emits 2 pixels
+        // per T-state, so each output pixel maps to a T-state within its
+        // line and a border change takes effect part-way across a row.
+        // Both the pixel clock and the event list are time-ordered, so one
+        // monotonic walk covers the whole frame.
+        let ev = &self.border_events;
+        let mut ei = 0;
         for r in 0..HEIGHT {
-            let col = self.border_at(self.row_tstate(r));
+            let row_ts = self.row_tstate(r) as i64;
             let row = &mut out[r * WIDTH..(r + 1) * WIDTH];
-            for px in row.iter_mut() {
-                *px = col;
+            for (x, px) in row.iter_mut().enumerate() {
+                let t = (row_ts + (x as i64 - BORDER_L as i64) / 2).max(0) as u64;
+                while ei + 1 < ev.len() && ev[ei + 1].0 <= t {
+                    ei += 1;
+                }
+                *px = ev[ei].1;
             }
         }
         // Screen over the border (from the displayed bank — 5, or the
