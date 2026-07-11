@@ -89,7 +89,7 @@ fn main() {
     let rom = roms.r48.clone();
 
     // Machine model: --model 48 (default) or --model 128.
-    let model = match args
+    let mut model = match args
         .iter()
         .position(|a| a == "--model")
         .and_then(|i| args.get(i + 1))
@@ -122,15 +122,26 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--loadtest" || a == "--snatest") {
         let path = args.get(i + 1).expect("--loadtest needs a path");
         let data = std::fs::read(path).expect("read file");
-        let mut spec = Spectrum::new(&rom, Model::Spectrum48);
-        for _ in 0..50 {
-            spec.run_frame();
-        }
-        let res = if path.to_lowercase().ends_with(".z80") {
-            spec.load_z80(&data)
-        } else {
-            spec.load_sna(&data)
+        let is_z80 = path.to_lowercase().ends_with(".z80");
+        let want = if is_z80 { machine::z80_model(&data) } else { machine::sna_model(&data) };
+        let want = match want {
+            Ok(m) => m,
+            Err(e) => {
+                println!("load error: {}", e);
+                return;
+            }
         };
+        // Snapshots restore the full machine state, so a machine with no
+        // ROM still works for testing when the 128K ROM isn't available.
+        let test_rom = roms.get(want).unwrap_or(&[]);
+        println!("model: {}", want.name());
+        let mut spec = Spectrum::new(test_rom, want);
+        if !test_rom.is_empty() {
+            for _ in 0..50 {
+                spec.run_frame();
+            }
+        }
+        let res = if is_z80 { spec.load_z80(&data) } else { spec.load_sna(&data) };
         if let Err(e) = res {
             println!("load error: {}", e);
             return;
@@ -141,7 +152,9 @@ fn main() {
             spec.run_frame();
         }
         println!("after {} frames, pc={:04X} sp={:04X}", frames, spec.cpu.pc, spec.cpu.sp);
-        print_screen(&spec.snapshot());
+        let fb = spec.snapshot();
+        println!("border index (top-left pixel): {}", fb[0]);
+        print_screen(&fb);
         let mut hist = [0u32; 16];
         for &p in &spec.snapshot() {
             hist[p as usize] += 1;
@@ -262,7 +275,27 @@ fn main() {
         }
     }
 
-    // Fail early if 128K mode was requested without the ROM to run it.
+    // A startup snapshot dictates the machine model.
+    if let Some((kind, data)) = &startup {
+        let want = match kind.as_str() {
+            "sna" => machine::sna_model(data),
+            "z80" => machine::z80_model(data),
+            _ => Ok(model),
+        };
+        match want {
+            Ok(m) if m != model => {
+                eprintln!("[model] {} snapshot requires the {} machine", kind, m.name());
+                model = m;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("[{}] {}", kind, e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // Fail early if 128K mode is needed without the ROM to run it.
     if model == Model::Spectrum128 {
         require_128(&roms);
     }
@@ -318,6 +351,37 @@ fn report(kind: &str, len: usize, res: Result<(), String>) {
     }
 }
 
+/// Make sure the machine matches the model a snapshot needs, rebuilding it
+/// (and re-announcing the stream config) when it doesn't. Returns false if
+/// the ROM for the wanted model isn't available.
+fn ensure_model(
+    spec: &mut Spectrum,
+    want: Model,
+    roms: &Roms,
+    bc: &ws::Broadcaster,
+    frame_dur: &mut Duration,
+) -> bool {
+    if spec.model() == want {
+        return true;
+    }
+    match roms.get(want) {
+        Some(rom) => {
+            eprintln!("[model] switching to ZX Spectrum {}", want.name());
+            *spec = Spectrum::new(rom, want);
+            bc.publish_config(&machine::config_json(want));
+            *frame_dur = Duration::from_nanos(want.frame_duration_ns());
+            true
+        }
+        None => {
+            eprintln!(
+                "[model] {} software needs the 128K ROM (roms/128.rom, see roms/README.md) — load ignored",
+                want.name()
+            );
+            false
+        }
+    }
+}
+
 fn emulator_loop(roms: Roms, model: Model, startup: Option<(String, Vec<u8>)>, bc: Arc<ws::Broadcaster>, iq: Arc<ws::InputQueue>) {
     let mut spec = Spectrum::new(roms.get(model).expect("ROM presence checked at startup"), model);
     bc.publish_config(&machine::config_json(model));
@@ -339,7 +403,7 @@ fn emulator_loop(roms: Roms, model: Model, startup: Option<(String, Vec<u8>)>, b
         }
     }
     // One frame = frame_ts / cpu_hz (19.968 ms on the 48K).
-    let frame_dur = Duration::from_nanos(spec.model().frame_duration_ns());
+    let mut frame_dur = Duration::from_nanos(spec.model().frame_duration_ns());
     let mut next = Instant::now() + frame_dur;
 
     loop {
@@ -348,8 +412,22 @@ fn emulator_loop(roms: Roms, model: Model, startup: Option<(String, Vec<u8>)>, b
                 machine::Input::Key(code, down) => spec.board.apply_key(&code, down),
                 machine::Input::Tap(code) => spec.board.tap(&code),
                 machine::Input::Reset => spec.reset(),
-                machine::Input::LoadSna(data) => report("sna", data.len(), spec.load_sna(&data)),
-                machine::Input::LoadZ80(data) => report("z80", data.len(), spec.load_z80(&data)),
+                machine::Input::LoadSna(data) => match machine::sna_model(&data) {
+                    Ok(m) => {
+                        if ensure_model(&mut spec, m, &roms, &bc, &mut frame_dur) {
+                            report("sna", data.len(), spec.load_sna(&data));
+                        }
+                    }
+                    Err(e) => eprintln!("[sna] load failed: {}", e),
+                },
+                machine::Input::LoadZ80(data) => match machine::z80_model(&data) {
+                    Ok(m) => {
+                        if ensure_model(&mut spec, m, &roms, &bc, &mut frame_dur) {
+                            report("z80", data.len(), spec.load_z80(&data));
+                        }
+                    }
+                    Err(e) => eprintln!("[z80] load failed: {}", e),
+                },
                 machine::Input::LoadTap(data) => report("tap", data.len(), spec.load_tap(&data)),
             }
         }

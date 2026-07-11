@@ -99,6 +99,17 @@ impl Ay {
         self.regs[self.selected as usize]
     }
 
+    /// Restore the whole register file at once (snapshot load).
+    pub fn load_state(&mut self, regs: &[u8; 16], selected: u8) {
+        for r in 0..16 {
+            self.regs[r] = regs[r] & REG_MASK[r];
+            self.sregs[r] = self.regs[r];
+        }
+        self.selected = selected & 0x0f;
+        self.env_pos = 0;
+        self.env_cnt = 0;
+    }
+
     /// Apply a register write to the synthesis state.
     fn apply(&mut self, reg: u8, val: u8) {
         self.sregs[reg as usize] = val & REG_MASK[reg as usize];

@@ -289,6 +289,17 @@ impl Board {
         self.paging = 0;
     }
 
+    /// Set the paging latch directly (snapshot restore bypasses the lock).
+    pub fn set_paging(&mut self, v: u8) {
+        self.paging = v & 0x3f;
+    }
+
+    /// Load a 16 KiB page directly into a RAM bank (snapshot restore).
+    pub fn write_bank(&mut self, bank: usize, data: &[u8]) {
+        let n = data.len().min(0x4000);
+        self.ram[bank * 0x4000..bank * 0x4000 + n].copy_from_slice(&data[..n]);
+    }
+
     fn mem_read(&self, addr: u16) -> u8 {
         let a = addr as usize;
         match a >> 14 {
@@ -627,13 +638,15 @@ impl Spectrum {
         fb
     }
 
-    /// Load a 48K .SNA snapshot into the running machine, resuming execution
-    /// at the snapshot's saved PC (popped from its stack, as the format
-    /// requires). Returns an error if the data isn't a valid 48K snapshot.
+    /// Load a .SNA snapshot (48K or 128K variant, told apart by size) into
+    /// the running machine. 48K resumes at the PC popped from the snapshot's
+    /// stack (as the format requires); 128K stores the PC in its trailer.
+    /// The machine model must already match — the caller switches models.
     pub fn load_sna(&mut self, data: &[u8]) -> Result<(), String> {
         const HDR: usize = 27;
-        if data.len() < HDR + 0xC000 {
-            return Err(format!("SNA too short: {} bytes (need {})", data.len(), HDR + 0xC000));
+        let model = sna_model(data)?;
+        if model != self.board.model {
+            return Err(format!("snapshot needs the {} machine", model.name()));
         }
         let rd16 = |i: usize| data[i] as u16 | (data[i + 1] as u16) << 8;
         let c = &mut self.cpu;
@@ -658,22 +671,50 @@ impl Spectrum {
         c.tstates = 0;
 
         self.board.set_border(data[26] & 7);
-        self.board.load_ram48(&data[HDR..HDR + 0xC000]);
 
-        // The saved PC sits on the stack; pop it (equivalent to RETN).
-        let sp = self.cpu.sp;
-        let lo = self.board.peek(sp) as u16;
-        let hi = self.board.peek(sp.wrapping_add(1)) as u16;
-        self.cpu.pc = hi << 8 | lo;
-        self.cpu.sp = sp.wrapping_add(2);
+        if model == Model::Spectrum48 {
+            self.board.load_ram48(&data[HDR..HDR + 0xC000]);
+            // The saved PC sits on the stack; pop it (equivalent to RETN).
+            let sp = self.cpu.sp;
+            let lo = self.board.peek(sp) as u16;
+            let hi = self.board.peek(sp.wrapping_add(1)) as u16;
+            self.cpu.pc = hi << 8 | lo;
+            self.cpu.sp = sp.wrapping_add(2);
+        } else {
+            // 128K layout: banks 5, 2 and the one paged at 0xC000, then a
+            // trailer (PC, port 0x7FFD, TR-DOS flag), then the remaining
+            // banks in ascending order.
+            let trailer = HDR + 0xC000;
+            let paging = data[trailer + 2];
+            let top = (paging & 7) as usize;
+            let banks_left = if top == 2 || top == 5 { 6 } else { 5 };
+            if data.len() < trailer + 4 + banks_left * 0x4000 {
+                return Err("128K SNA truncated for its paging byte".into());
+            }
+            self.board.set_paging(paging);
+            self.board.write_bank(5, &data[HDR..HDR + 0x4000]);
+            self.board.write_bank(2, &data[HDR + 0x4000..HDR + 0x8000]);
+            self.board.write_bank(top, &data[HDR + 0x8000..HDR + 0xC000]);
+            self.cpu.pc = rd16(trailer);
+            let mut off = trailer + 4;
+            for bank in 0..8 {
+                if bank == 5 || bank == 2 || bank == top {
+                    continue;
+                }
+                self.board.write_bank(bank, &data[off..off + 0x4000]);
+                off += 0x4000;
+            }
+        }
         Ok(())
     }
 
-    /// Load a .Z80 snapshot (versions 1, 2 and 3 for the 48K model), with
-    /// RLE decompression. Resumes at the snapshot's saved PC.
+    /// Load a .Z80 snapshot (versions 1, 2 and 3; 48K and 128K hardware),
+    /// with RLE decompression. Resumes at the snapshot's saved PC. The
+    /// machine model must already match — the caller switches models.
     pub fn load_z80(&mut self, data: &[u8]) -> Result<(), String> {
-        if data.len() < 30 {
-            return Err("Z80 too short".into());
+        let model = z80_model(data)?;
+        if model != self.board.model {
+            return Err(format!("snapshot needs the {} machine", model.name()));
         }
         let rd16 = |i: usize| data[i] as u16 | (data[i + 1] as u16) << 8;
         let c = &mut self.cpu;
@@ -713,11 +754,18 @@ impl Spectrum {
             self.board.load_ram48(&ram);
         } else {
             // Version 2/3: extended header + paged memory blocks.
-            if data.len() < 34 {
-                return Err("Z80 v2/v3 header truncated".into());
-            }
             let add_len = rd16(30) as usize;
             self.cpu.pc = rd16(32);
+            if model == Model::Spectrum128 {
+                // Byte 35 = last 0x7FFD write; 38 = selected AY register;
+                // 39..55 = the AY register file.
+                self.board.set_paging(data[35]);
+                if data.len() >= 55 {
+                    let mut regs = [0u8; 16];
+                    regs.copy_from_slice(&data[39..55]);
+                    self.board.ay.load_state(&regs, data[38]);
+                }
+            }
             let mut off = 32 + add_len;
             while off + 3 <= data.len() {
                 let blk_len = rd16(off) as usize;
@@ -735,15 +783,22 @@ impl Spectrum {
                     (decompress_z80(&data[off..off + blk_len], 0x4000), blk_len)
                 };
                 off += consumed;
-                // 48K page numbers: 8->0x4000, 4->0x8000, 5->0xC000.
-                let addr = match page {
-                    8 => 0x4000u16,
-                    4 => 0x8000,
-                    5 => 0xC000,
-                    _ => continue,
-                };
-                for (i, &byte) in raw.iter().take(0x4000).enumerate() {
-                    self.board.write(addr.wrapping_add(i as u16), byte);
+                if model == Model::Spectrum128 {
+                    // 128K page numbers: 3..=10 map to RAM banks 0..=7.
+                    if (3..=10).contains(&page) {
+                        self.board.write_bank(page as usize - 3, &raw);
+                    }
+                } else {
+                    // 48K page numbers: 8->0x4000, 4->0x8000, 5->0xC000.
+                    let addr = match page {
+                        8 => 0x4000u16,
+                        4 => 0x8000,
+                        5 => 0xC000,
+                        _ => continue,
+                    };
+                    for (i, &byte) in raw.iter().take(0x4000).enumerate() {
+                        self.board.write(addr.wrapping_add(i as u16), byte);
+                    }
                 }
             }
         }
@@ -854,6 +909,41 @@ impl Spectrum {
             video: self.video.clone(),
             audio: self.audio.clone(),
         }
+    }
+}
+
+/// Which machine a .SNA snapshot is for, told apart by its exact size:
+/// 48K images are 49179 bytes; the 128K variant appends a trailer plus the
+/// remaining banks (131103, or 147487 when the paged bank duplicates 2/5).
+pub fn sna_model(data: &[u8]) -> Result<Model, String> {
+    match data.len() {
+        49179 => Ok(Model::Spectrum48),
+        131103 | 147487 => Ok(Model::Spectrum128),
+        n => Err(format!("unrecognised SNA size: {} bytes", n)),
+    }
+}
+
+/// Which machine a .Z80 snapshot is for. Version 1 is always 48K; v2/v3
+/// declare hardware in byte 34 (whose meaning shifted between versions).
+pub fn z80_model(data: &[u8]) -> Result<Model, String> {
+    if data.len() < 30 {
+        return Err("Z80 too short".into());
+    }
+    let pc_v1 = data[6] as u16 | (data[7] as u16) << 8;
+    if pc_v1 != 0 {
+        return Ok(Model::Spectrum48); // version 1
+    }
+    if data.len() < 55 {
+        return Err("Z80 v2/v3 header truncated".into());
+    }
+    let add_len = data[30] as usize | (data[31] as usize) << 8;
+    let hw = data[34];
+    match (add_len, hw) {
+        (23, 0 | 1) => Ok(Model::Spectrum48), // v2
+        (23, 3 | 4) => Ok(Model::Spectrum128),
+        (_, 0 | 1 | 3) => Ok(Model::Spectrum48), // v3
+        (_, 4 | 5) => Ok(Model::Spectrum128),
+        _ => Err(format!("unsupported .Z80 hardware mode {} (only 48K/128K)", hw)),
     }
 }
 
