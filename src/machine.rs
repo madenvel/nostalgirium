@@ -140,6 +140,8 @@ pub enum Input {
     LoadZ80(Vec<u8>),
     /// Insert a .TAP tape (loaded on the next ROM `LOAD`).
     LoadTap(Vec<u8>),
+    /// Start/pause real-time tape playback.
+    TapeToggle,
     Reset,
 }
 
@@ -176,6 +178,118 @@ impl Tape {
         }
         b
     }
+
+    fn rewind(&mut self) {
+        self.pos = 0;
+    }
+}
+
+// --- Real-time tape playback ------------------------------------------------
+//
+// Standard-speed pulse timings in T-states, as the ROM's SAVE writes them.
+// TAP files carry no timing information, so these are the only timings a
+// TAP can mean; loaders that bit-bang the EAR line at standard speed work.
+
+const PILOT_PULSE: u64 = 2168;
+const SYNC1_PULSE: u64 = 667;
+const SYNC2_PULSE: u64 = 735;
+const BIT0_PULSE: u64 = 855;
+const BIT1_PULSE: u64 = 1710;
+/// Header blocks (flag < 0x80) get the long pilot, data blocks the short.
+const HEADER_PILOTS: u32 = 8063;
+const DATA_PILOTS: u32 = 3223;
+/// Silence between blocks (~1 s), as on a real SAVE.
+const BLOCK_GAP: u64 = 3_500_000;
+
+enum TapePhase {
+    Pilot { left: u32 },
+    Sync { second: bool },
+    Data { byte: usize, mask: u8, second_half: bool },
+    Gap,
+}
+
+/// Replays TAP blocks as an EAR pulse train against a global T-state clock.
+/// Advanced lazily from I/O reads; each pulse boundary toggles the level.
+struct TapePlayer {
+    block: Vec<u8>,
+    phase: TapePhase,
+    level: u8,
+    /// Global T-state of the next edge. While paused this holds the
+    /// *remaining* time instead (rebased on resume).
+    next_edge: u64,
+}
+
+impl TapePlayer {
+    /// Start playback from the tape's current block. None at end of tape.
+    fn new(tape: &mut Tape, now: u64) -> Option<TapePlayer> {
+        let block = tape.next_block()?;
+        Some(TapePlayer {
+            phase: TapePhase::Pilot { left: pilot_count(&block) },
+            block,
+            level: 0,
+            next_edge: now + PILOT_PULSE,
+        })
+    }
+
+    fn bit_pulse(&self, byte: usize, mask: u8) -> u64 {
+        if self.block[byte] & mask != 0 { BIT1_PULSE } else { BIT0_PULSE }
+    }
+
+    /// Process one edge: toggle the level (gaps don't toggle) and schedule
+    /// the next one. Returns false when the tape has run out.
+    fn step(&mut self, tape: &mut Tape) -> bool {
+        match self.phase {
+            TapePhase::Pilot { left } => {
+                self.level ^= 1;
+                if left > 1 {
+                    self.phase = TapePhase::Pilot { left: left - 1 };
+                    self.next_edge += PILOT_PULSE;
+                } else {
+                    self.phase = TapePhase::Sync { second: false };
+                    self.next_edge += SYNC1_PULSE;
+                }
+            }
+            TapePhase::Sync { second: false } => {
+                self.level ^= 1;
+                self.phase = TapePhase::Sync { second: true };
+                self.next_edge += SYNC2_PULSE;
+            }
+            TapePhase::Sync { second: true } => {
+                self.level ^= 1;
+                self.phase = TapePhase::Data { byte: 0, mask: 0x80, second_half: false };
+                self.next_edge += self.bit_pulse(0, 0x80);
+            }
+            TapePhase::Data { byte, mask, second_half } => {
+                self.level ^= 1;
+                if !second_half {
+                    self.phase = TapePhase::Data { byte, mask, second_half: true };
+                    self.next_edge += self.bit_pulse(byte, mask);
+                } else {
+                    let (nb, nm) = if mask == 1 { (byte + 1, 0x80) } else { (byte, mask >> 1) };
+                    if nb < self.block.len() {
+                        self.phase = TapePhase::Data { byte: nb, mask: nm, second_half: false };
+                        self.next_edge += self.bit_pulse(nb, nm);
+                    } else {
+                        self.phase = TapePhase::Gap;
+                        self.next_edge += BLOCK_GAP;
+                    }
+                }
+            }
+            TapePhase::Gap => match tape.next_block() {
+                Some(b) => {
+                    self.phase = TapePhase::Pilot { left: pilot_count(&b) };
+                    self.block = b;
+                    self.next_edge += PILOT_PULSE;
+                }
+                None => return false,
+            },
+        }
+        true
+    }
+}
+
+fn pilot_count(block: &[u8]) -> u32 {
+    if block.first().copied().unwrap_or(0) < 0x80 { HEADER_PILOTS } else { DATA_PILOTS }
 }
 
 /// The Spectrum bus: ROM + banked RAM, ULA state and I/O.
@@ -193,6 +307,9 @@ pub struct Board {
     /// Current absolute T-state within the frame (updated by the run loop
     /// before each CPU step) — used to timestamp border/beeper changes.
     pub now: u64,
+    /// T-states elapsed before this frame since power-on (monotonic tape
+    /// clock: `frame_base + now` is "now" in absolute time).
+    frame_base: u64,
 
     border: u8,
     /// Beeper level 0..=3 (bit4 speaker << 1 | bit3 MIC).
@@ -218,6 +335,26 @@ pub struct Board {
     /// AY-3-8912 sound chip (wired up on the 128K only).
     pub ay: Ay,
 
+    /// Inserted tape, if any. Blocks are consumed either instantly by the
+    /// LD-BYTES trap or pulse-by-pulse by `player` — both share `pos`.
+    tape: Option<Tape>,
+    player: Option<TapePlayer>,
+    playing: bool,
+    /// Set by an explicit pause: blocks the auto-start heuristic until an
+    /// explicit start (auto-pauses don't set it, so multiloads resume).
+    manual_pause: bool,
+    /// When false (--tape-realtime), the LD-BYTES trap never fires and even
+    /// the ROM loader reads the tape from real-time pulses.
+    trap_enabled: bool,
+    /// (tstate, level 0/1) tape EAR edges this frame, for the audio mix.
+    ear_events: Vec<(u64, u8)>,
+    /// ULA port reads this frame / last frame — a sustained storm of them
+    /// is a loader polling the EAR line, which auto-starts playback.
+    ula_reads: u32,
+    prev_ula_reads: u32,
+    /// Consecutive frames with no ULA reads while playing (auto-pause).
+    quiet_frames: u32,
+
     /// Debug: histogram of I/O port low-bytes read.
     port_log: std::collections::BTreeMap<u8, u32>,
 }
@@ -233,6 +370,7 @@ impl Board {
             ram: vec![0u8; 8 * 0x4000].into_boxed_slice(),
             paging: 0,
             now: 0,
+            frame_base: 0,
             border: 7,
             speaker: 0,
             ear_in: 0,
@@ -244,6 +382,15 @@ impl Board {
             border_events: Vec::with_capacity(64),
             speaker_events: Vec::with_capacity(4096),
             ay: Ay::new(),
+            tape: None,
+            player: None,
+            playing: false,
+            manual_pause: false,
+            trap_enabled: true,
+            ear_events: Vec::with_capacity(512),
+            ula_reads: 0,
+            prev_ula_reads: 0,
+            quiet_frames: 0,
             port_log: std::collections::BTreeMap::new(),
         }
     }
@@ -341,6 +488,13 @@ impl Board {
         self.border_events.push((0, self.border));
         self.speaker_events.clear();
         self.speaker_events.push((0, self.speaker));
+        self.ear_events.clear();
+        let ear = if self.playing {
+            self.player.as_ref().map_or(0, |p| p.level)
+        } else {
+            0
+        };
+        self.ear_events.push((0, ear));
         self.ay.begin_frame();
     }
 
@@ -408,6 +562,138 @@ impl Board {
 
     pub fn set_border(&mut self, c: u8) {
         self.border = c & 7;
+    }
+
+    // --- tape ---------------------------------------------------------------
+
+    pub fn insert_tape(&mut self, t: Tape) {
+        self.tape = Some(t);
+        self.player = None;
+        self.playing = false;
+        self.manual_pause = false;
+    }
+
+    pub fn set_trap_enabled(&mut self, on: bool) {
+        self.trap_enabled = on;
+    }
+
+    /// Should the LD-BYTES trap fire? Only with a tape inserted, the trap
+    /// allowed, playback idle, and the 48K BASIC ROM executing.
+    pub fn tape_trap_ready(&self) -> bool {
+        self.tape.is_some() && self.trap_enabled && !self.playing && self.rom48_active()
+    }
+
+    /// Hand the next tape block to the LD-BYTES trap.
+    pub fn tape_next_block(&mut self) -> Option<Vec<u8>> {
+        self.tape.as_mut().and_then(|t| t.next_block())
+    }
+
+    /// Rewind to the start of the tape and stop playback (machine reset).
+    pub fn rewind_tape(&mut self) {
+        if let Some(t) = &mut self.tape {
+            t.rewind();
+        }
+        self.player = None;
+        self.playing = false;
+        self.manual_pause = false;
+    }
+
+    /// Start (or resume) real-time playback from the current tape position.
+    pub fn start_tape(&mut self) {
+        if self.playing {
+            return;
+        }
+        let now = self.frame_base + self.now;
+        if let Some(p) = &mut self.player {
+            // Was paused: next_edge holds the remaining time — rebase it.
+            p.next_edge += now;
+        } else {
+            let Some(t) = &mut self.tape else { return };
+            match TapePlayer::new(t, now) {
+                Some(p) => self.player = Some(p),
+                None => return, // at end of tape
+            }
+        }
+        self.playing = true;
+        self.quiet_frames = 0;
+        eprintln!("[tape] playing");
+    }
+
+    /// Pause playback, keeping the position (next_edge becomes relative).
+    pub fn pause_tape(&mut self) {
+        if !self.playing {
+            return;
+        }
+        let now = self.frame_base + self.now;
+        if let Some(p) = &mut self.player {
+            p.next_edge = p.next_edge.saturating_sub(now);
+        }
+        self.playing = false;
+        eprintln!("[tape] paused");
+    }
+
+    pub fn tape_toggle(&mut self) {
+        if self.playing {
+            self.pause_tape();
+            self.manual_pause = true;
+        } else {
+            self.manual_pause = false;
+            self.start_tape();
+        }
+    }
+
+    /// Current EAR level, advancing the pulse train up to "now". Records
+    /// each edge for the audio mix; stops everything at end of tape.
+    fn tape_ear(&mut self) -> u8 {
+        let t_global = self.frame_base + self.now;
+        let (Some(player), Some(tape)) = (&mut self.player, &mut self.tape) else {
+            return self.ear_in;
+        };
+        let mut ended = false;
+        while player.next_edge <= t_global {
+            let edge_t = player.next_edge;
+            let before = player.level;
+            if !player.step(tape) {
+                ended = true;
+                break;
+            }
+            if player.level != before {
+                self.ear_events.push((edge_t.saturating_sub(self.frame_base), player.level));
+            }
+        }
+        let level = player.level;
+        if ended {
+            self.player = None;
+            self.playing = false;
+            eprintln!("[tape] end of tape");
+        }
+        level
+    }
+
+    /// Per-frame tape housekeeping: auto-start playback when a loader
+    /// polls the ULA port hard for two consecutive frames (the trap covers
+    /// ROM loads, so a storm means a custom loader — or the ROM itself in
+    /// --tape-realtime mode); auto-pause after ~1 s of silence.
+    fn tape_frame_end(&mut self) {
+        let reads = self.ula_reads;
+        if self.playing {
+            if reads == 0 {
+                self.quiet_frames += 1;
+                if self.quiet_frames >= 50 {
+                    self.pause_tape();
+                }
+            } else {
+                self.quiet_frames = 0;
+            }
+        } else if !self.manual_pause
+            && self.tape.is_some()
+            && reads >= 800
+            && self.prev_ula_reads >= 800
+        {
+            self.start_tape();
+        }
+        self.prev_ula_reads = reads;
+        self.ula_reads = 0;
     }
 
     /// Load 48 KiB of RAM (0x4000..0xFFFF) from a snapshot body, through
@@ -490,20 +776,26 @@ impl Board {
         }
     }
 
-    /// Render this frame's beeper waveform as bipolar f32 samples.
+    /// Render this frame's beeper waveform (plus the tape EAR signal, at
+    /// tape-recorder volume) as bipolar f32 samples.
     pub fn render_audio(&self, out: &mut [f32]) {
         debug_assert_eq!(out.len(), SAMPLES_PER_FRAME);
         let frame_ts = self.model.frame_ts();
         let mut ei = 0;
+        let mut ej = 0;
         let ev = &self.speaker_events;
+        let te = &self.ear_events;
         for (i, s) in out.iter_mut().enumerate() {
             let t = (i as u64 * frame_ts) / SAMPLES_PER_FRAME as u64;
             while ei + 1 < ev.len() && ev[ei + 1].0 <= t {
                 ei += 1;
             }
+            while ej + 1 < te.len() && te[ej + 1].0 <= t {
+                ej += 1;
+            }
             // level 0..=3 -> roughly -0.3..+0.3, DC-free-ish
             let level = ev[ei].1 as f32;
-            *s = (level / 3.0 - 0.5) * 0.6;
+            *s = (level / 3.0 - 0.5) * 0.6 + te[ej].1 as f32 * 0.08;
         }
     }
 }
@@ -526,6 +818,7 @@ impl Bus for Board {
     fn io_read(&mut self, port: u16) -> u8 {
         *self.port_log.entry(port as u8).or_insert(0) += 1;
         if port & 1 == 0 {
+            self.ula_reads += 1;
             // ULA: keyboard on bits 0-4, EAR on bit 6.
             let hi = (port >> 8) as u8;
             let mut keys = 0x1f;
@@ -534,8 +827,9 @@ impl Bus for Board {
                     keys &= self.keyboard[row];
                 }
             }
-            // bits 5,7 read as 1; bit 6 is EAR (tape in), unused here.
-            0xa0 | (self.ear_in << 6) | (keys & 0x1f)
+            let ear = if self.playing { self.tape_ear() } else { self.ear_in };
+            // bits 5,7 read as 1; bit 6 is EAR (tape in).
+            0xa0 | (ear << 6) | (keys & 0x1f)
         } else if self.model == Model::Spectrum128 && port & 0xc002 == 0xc000 {
             // AY register read (0xFFFD: A15=A14=1, A1=0).
             self.ay.read_data()
@@ -595,8 +889,6 @@ pub struct Spectrum {
     frame_no: u64,
     video: Vec<u8>,
     audio: Vec<f32>,
-    /// Inserted tape, if any (used by the LD-BYTES ROM trap).
-    tape: Option<Tape>,
     /// DC-blocker state (previous input/output sample), kept across frames.
     dc_x: f32,
     dc_y: f32,
@@ -612,7 +904,6 @@ impl Spectrum {
             frame_no: 0,
             video: vec![0u8; WIDTH * HEIGHT],
             audio: vec![0f32; SAMPLES_PER_FRAME],
-            tape: None,
             dc_x: 0.0,
             dc_y: 0.0,
         }
@@ -626,6 +917,7 @@ impl Spectrum {
         self.cpu.reset();
         self.board.reset_paging();
         self.board.ay.reset();
+        self.board.rewind_tape();
     }
 
     /// Render the current screen into an indexed buffer (used by the
@@ -803,10 +1095,11 @@ impl Spectrum {
         Ok(())
     }
 
-    /// Insert a .TAP tape. It is loaded instantly when the ROM next executes
-    /// a `LOAD` (see [`Spectrum::tape_trap`]).
+    /// Insert a .TAP tape. It loads instantly when the ROM next executes a
+    /// `LOAD` (see [`Spectrum::tape_trap`]), or in real time from pulses if
+    /// a custom loader polls the EAR line (or the trap is disabled).
     pub fn load_tap(&mut self, data: &[u8]) -> Result<(), String> {
-        self.tape = Some(Tape::parse(data)?);
+        self.board.insert_tape(Tape::parse(data)?);
         Ok(())
     }
 
@@ -819,7 +1112,7 @@ impl Spectrum {
         let ix0 = self.cpu.ix;
         let de0 = (self.cpu.d as u16) << 8 | self.cpu.e as u16;
 
-        let block = match self.tape.as_mut().and_then(|t| t.next_block()) {
+        let block = match self.board.tape_next_block() {
             Some(b) if b.len() >= 2 => b,
             _ => return self.tape_ret(false),
         };
@@ -875,9 +1168,10 @@ impl Spectrum {
         self.cpu.interrupt(&mut self.board);
         while self.cpu.tstates < frame_ts {
             // Instant tape load: intercept the ROM's LD-BYTES entry (0x0556).
-            // Only when the 48K BASIC ROM is the one executing — on the 128K
-            // that address is data in ROM 0 (the editor/menu).
-            if self.tape.is_some() && self.cpu.pc == 0x0556 && self.board.rom48_active() {
+            // Only when the 48K BASIC ROM is the one executing (on the 128K
+            // that address is data in ROM 0), the trap is enabled, and the
+            // tape isn't already playing in real time.
+            if self.cpu.pc == 0x0556 && self.board.tape_trap_ready() {
                 self.tape_trap();
             }
             self.board.now = self.cpu.tstates;
@@ -901,6 +1195,8 @@ impl Spectrum {
             *s = y;
         }
         self.board.end_frame_keys();
+        self.board.tape_frame_end();
+        self.board.frame_base += frame_ts;
         self.frame_no = self.frame_no.wrapping_add(1);
 
         Frame {

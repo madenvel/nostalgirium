@@ -387,6 +387,8 @@ fn parse_input(s: &str) -> Option<Input> {
     let s = s.trim();
     if s == "R" {
         Some(Input::Reset)
+    } else if s == "TAPE" {
+        Some(Input::TapeToggle)
     } else if let Some(code) = s.strip_prefix("D:") {
         Some(Input::Key(code.to_string(), true))
     } else if let Some(code) = s.strip_prefix("U:") {
