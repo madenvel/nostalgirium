@@ -5,6 +5,7 @@
 //! [`Board`] is the [`Bus`] the CPU talks to. [`Spectrum`] owns the CPU
 //! and the board and knows how to run exactly one video frame.
 
+use crate::ay::Ay;
 use crate::z80::{Bus, Cpu};
 use std::collections::HashSet;
 
@@ -214,6 +215,9 @@ pub struct Board {
     /// (tstate, level 0..=3) beeper changes this frame.
     speaker_events: Vec<(u64, u8)>,
 
+    /// AY-3-8912 sound chip (wired up on the 128K only).
+    pub ay: Ay,
+
     /// Debug: histogram of I/O port low-bytes read.
     port_log: std::collections::BTreeMap<u8, u32>,
 }
@@ -239,6 +243,7 @@ impl Board {
             taps: Vec::new(),
             border_events: Vec::with_capacity(64),
             speaker_events: Vec::with_capacity(4096),
+            ay: Ay::new(),
             port_log: std::collections::BTreeMap::new(),
         }
     }
@@ -325,6 +330,7 @@ impl Board {
         self.border_events.push((0, self.border));
         self.speaker_events.clear();
         self.speaker_events.push((0, self.speaker));
+        self.ay.begin_frame();
     }
 
     // --- keyboard ---------------------------------------------------------
@@ -521,6 +527,9 @@ impl Bus for Board {
             }
             // bits 5,7 read as 1; bit 6 is EAR (tape in), unused here.
             0xa0 | (self.ear_in << 6) | (keys & 0x1f)
+        } else if self.model == Model::Spectrum128 && port & 0xc002 == 0xc000 {
+            // AY register read (0xFFFD: A15=A14=1, A1=0).
+            self.ay.read_data()
         } else if port & 0xff == 0x1f {
             // Kempston joystick (active-high): right/left/down/up/fire.
             let mut j = 0u8;
@@ -549,10 +558,18 @@ impl Bus for Board {
                 self.speaker_events.push((self.now, level));
             }
         }
-        // 128K paging latch at 0x7FFD (decoded as A15=0, A1=0). Bit 5 locks
-        // the latch until reset (used to turn the machine into a 48K).
-        if self.model == Model::Spectrum128 && port & 0x8002 == 0 && self.paging & 0x20 == 0 {
-            self.paging = val & 0x3f;
+        if self.model == Model::Spectrum128 {
+            // Paging latch at 0x7FFD (decoded as A15=0, A1=0). Bit 5 locks
+            // the latch until reset (used to turn the machine into a 48K).
+            if port & 0x8002 == 0 && self.paging & 0x20 == 0 {
+                self.paging = val & 0x3f;
+            }
+            // AY: 0xFFFD selects a register, 0xBFFD writes it.
+            if port & 0xc002 == 0xc000 {
+                self.ay.select(val);
+            } else if port & 0xc002 == 0x8000 {
+                self.ay.write_data(val, self.now);
+            }
         }
     }
 }
@@ -571,6 +588,9 @@ pub struct Spectrum {
     audio: Vec<f32>,
     /// Inserted tape, if any (used by the LD-BYTES ROM trap).
     tape: Option<Tape>,
+    /// DC-blocker state (previous input/output sample), kept across frames.
+    dc_x: f32,
+    dc_y: f32,
 }
 
 impl Spectrum {
@@ -584,6 +604,8 @@ impl Spectrum {
             video: vec![0u8; WIDTH * HEIGHT],
             audio: vec![0f32; SAMPLES_PER_FRAME],
             tape: None,
+            dc_x: 0.0,
+            dc_y: 0.0,
         }
     }
 
@@ -594,6 +616,7 @@ impl Spectrum {
     pub fn reset(&mut self) {
         self.cpu.reset();
         self.board.reset_paging();
+        self.board.ay.reset();
     }
 
     /// Render the current screen into an indexed buffer (used by the
@@ -812,6 +835,18 @@ impl Spectrum {
         let flash = (self.frame_no >> 4) & 1 != 0; // swap every 16 frames
         self.board.render_indexed(&mut self.video, flash);
         self.board.render_audio(&mut self.audio);
+        if self.board.model == Model::Spectrum128 {
+            self.board.ay.render(&mut self.audio, frame_ts);
+        }
+        // One-pole DC blocker over the final mix: the idle beeper level and
+        // the unipolar AY both carry DC. ~10 Hz cutoff — inaudible droop.
+        for s in self.audio.iter_mut() {
+            let x = *s;
+            let y = x - self.dc_x + 0.9985 * self.dc_y;
+            self.dc_x = x;
+            self.dc_y = y;
+            *s = y;
+        }
         self.board.end_frame_keys();
         self.frame_no = self.frame_no.wrapping_add(1);
 
