@@ -44,6 +44,7 @@
   <button id="capsBtn">CAPS SHIFT</button>
   <button id="symBtn">SYM SHIFT</button>
   <button id="resetBtn">Reset</button>
+  <button id="modelBtn" title="cold-boot the other machine">48K/128K</button>
   <button id="tapeBtn" title="start/pause real-time tape playback">Tape ▶/⏸</button>
   <button id="loadBtn">Load game…</button>
   <input id="fileInput" type="file" accept=".sna,.z80,.tap" hidden>
@@ -110,6 +111,8 @@
     const model = 'ZX Spectrum ' + (c.model || '48K');
     document.getElementById('modelTag').textContent = model;
     document.title = 'nostalgirium — ' + model;
+    document.getElementById('modelBtn').textContent =
+      'Switch to ' + (c.model === '128K' ? '48K' : '128K');
     canvas.width = c.width;
     canvas.height = c.height;
     // Build the palette-index -> packed RGBA lookup.
@@ -212,6 +215,11 @@
   stickyButton(document.getElementById('symBtn'), 'ControlLeft');
   document.getElementById('resetBtn').addEventListener('click', () => { send('R'); canvas.focus(); });
   document.getElementById('tapeBtn').addEventListener('click', () => { send('TAPE'); canvas.focus(); });
+  document.getElementById('modelBtn').addEventListener('click', () => {
+    if (!cfg) return;
+    send('M:' + (cfg.model === '128K' ? '48' : '128'));
+    canvas.focus();
+  });
 
   // ---- Load a game (.sna / .z80 / .tap) and upload it as a binary message.
   // Tag by extension: 'S' snapshot, 'Z' z80 snapshot, 'T' tape. A .tap then

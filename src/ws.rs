@@ -5,7 +5,7 @@
 //! writing frames (blocking on a [`Broadcaster`] condvar) and one reader
 //! thread per connection turning key messages into [`Input`] events.
 
-use crate::machine::Input;
+use crate::machine::{Input, Model};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -389,6 +389,10 @@ fn parse_input(s: &str) -> Option<Input> {
         Some(Input::Reset)
     } else if s == "TAPE" {
         Some(Input::TapeToggle)
+    } else if s == "M:48" {
+        Some(Input::SetModel(Model::Spectrum48))
+    } else if s == "M:128" {
+        Some(Input::SetModel(Model::Spectrum128))
     } else if let Some(code) = s.strip_prefix("D:") {
         Some(Input::Key(code.to_string(), true))
     } else if let Some(code) = s.strip_prefix("U:") {

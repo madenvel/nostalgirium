@@ -493,6 +493,10 @@ fn emulator_loop(
                 },
                 machine::Input::LoadTap(data) => report("tap", data.len(), spec.load_tap(&data)),
                 machine::Input::TapeToggle => spec.board.tape_toggle(),
+                machine::Input::SetModel(m) => {
+                    // Cold boot into the requested machine (no-op if already it).
+                    ensure_model(&mut spec, m, &roms, &bc, &mut frame_dur, tape_realtime);
+                }
             }
         }
 
