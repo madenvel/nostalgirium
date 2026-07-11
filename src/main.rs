@@ -218,6 +218,42 @@ fn main() {
         return;
     }
 
+    // Headless real-time tape test: like --taptest but with the LD-BYTES
+    // trap disabled, so the genuine ROM loader must decode the pulse train
+    // (validating the tape player's timing end-to-end). Takes ~10 emulated
+    // seconds; runs much faster than real time headless.
+    if let Some(i) = args.iter().position(|a| a == "--taptest-rt") {
+        let path = args.get(i + 1).expect("--taptest-rt needs a path");
+        let data = std::fs::read(path).expect("read tap");
+        let mut spec = Spectrum::new(&rom, Model::Spectrum48);
+        spec.board.set_trap_enabled(false);
+        for _ in 0..80 {
+            spec.run_frame();
+        }
+        spec.load_tap(&data).expect("parse tap");
+        println!("tape inserted ({} bytes), trap disabled", data.len());
+        type_load_command(&mut spec);
+        // Header pilot ≈250 frames + gap + data pilot ≈100 + data; give slack.
+        for _ in 0..900 {
+            spec.run_frame();
+        }
+        let fb = spec.snapshot();
+        println!("border index (top-left pixel): {}", fb[0]);
+        println!("non-empty display rows:");
+        for row in 0..24 {
+            let t = decode_text_row(&spec, row);
+            if !t.is_empty() {
+                println!("  row {:2}: \"{}\"", row, t);
+            }
+        }
+        // make_test_tap.py's program runs `10 BORDER 5` on autostart.
+        println!(
+            "realtime load: {}",
+            if fb[0] == 5 { "OK (program loaded and ran)" } else { "FAIL" }
+        );
+        return;
+    }
+
     // Headless TAP test: boot, insert tape, auto-type LOAD "", show result.
     if let Some(i) = args.iter().position(|a| a == "--taptest") {
         let path = args.get(i + 1).expect("--taptest needs a path");
@@ -308,13 +344,17 @@ fn main() {
     let broadcaster = ws::Broadcaster::new();
     let inputs = ws::InputQueue::new();
 
+    // Optional: disable the LD-BYTES trap so even standard loads run from
+    // real-time pulses (authentic speed, loading stripes and sound).
+    let tape_realtime = args.iter().any(|a| a == "--tape-realtime");
+
     // Emulator thread: runs forever at Spectrum rate, publishing frames.
     {
         let bc = broadcaster.clone();
         let iq = inputs.clone();
         thread::Builder::new()
             .name("emulator".into())
-            .spawn(move || emulator_loop(roms, model, startup, bc, iq))
+            .spawn(move || emulator_loop(roms, model, startup, tape_realtime, bc, iq))
             .expect("spawn emulator thread");
     }
 
@@ -365,6 +405,7 @@ fn ensure_model(
     roms: &Roms,
     bc: &ws::Broadcaster,
     frame_dur: &mut Duration,
+    tape_realtime: bool,
 ) -> bool {
     if spec.model() == want {
         return true;
@@ -373,6 +414,7 @@ fn ensure_model(
         Some(rom) => {
             eprintln!("[model] switching to ZX Spectrum {}", want.name());
             *spec = Spectrum::new(rom, want);
+            spec.board.set_trap_enabled(!tape_realtime);
             bc.publish_config(&machine::config_json(want));
             *frame_dur = Duration::from_nanos(want.frame_duration_ns());
             true
@@ -387,8 +429,16 @@ fn ensure_model(
     }
 }
 
-fn emulator_loop(roms: Roms, model: Model, startup: Option<(String, Vec<u8>)>, bc: Arc<ws::Broadcaster>, iq: Arc<ws::InputQueue>) {
+fn emulator_loop(
+    roms: Roms,
+    model: Model,
+    startup: Option<(String, Vec<u8>)>,
+    tape_realtime: bool,
+    bc: Arc<ws::Broadcaster>,
+    iq: Arc<ws::InputQueue>,
+) {
     let mut spec = Spectrum::new(roms.get(model).expect("ROM presence checked at startup"), model);
+    spec.board.set_trap_enabled(!tape_realtime);
     bc.publish_config(&machine::config_json(model));
 
     if let Some((kind, data)) = startup {
@@ -419,7 +469,7 @@ fn emulator_loop(roms: Roms, model: Model, startup: Option<(String, Vec<u8>)>, b
                 machine::Input::Reset => spec.reset(),
                 machine::Input::LoadSna(data) => match machine::sna_model(&data) {
                     Ok(m) => {
-                        if ensure_model(&mut spec, m, &roms, &bc, &mut frame_dur) {
+                        if ensure_model(&mut spec, m, &roms, &bc, &mut frame_dur, tape_realtime) {
                             report("sna", data.len(), spec.load_sna(&data));
                         }
                     }
@@ -427,13 +477,14 @@ fn emulator_loop(roms: Roms, model: Model, startup: Option<(String, Vec<u8>)>, b
                 },
                 machine::Input::LoadZ80(data) => match machine::z80_model(&data) {
                     Ok(m) => {
-                        if ensure_model(&mut spec, m, &roms, &bc, &mut frame_dur) {
+                        if ensure_model(&mut spec, m, &roms, &bc, &mut frame_dur, tape_realtime) {
                             report("z80", data.len(), spec.load_z80(&data));
                         }
                     }
                     Err(e) => eprintln!("[z80] load failed: {}", e),
                 },
                 machine::Input::LoadTap(data) => report("tap", data.len(), spec.load_tap(&data)),
+                machine::Input::TapeToggle => spec.board.tape_toggle(),
             }
         }
 
