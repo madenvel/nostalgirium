@@ -2,7 +2,7 @@
 name = "nostalgirium"
 version = "0.1.0"
 edition = "2021"
-description = "ZX Spectrum 48K emulator backend (Z80 core + ULA), streaming video/audio over WebSocket."
+description = "ZX Spectrum 48K/128K emulator backend (Z80 core + ULA + AY), streaming video/audio over WebSocket."
 license = "MIT"
 repository = "https://github.com/madenvel/nostalgirium"
 readme = "README.md"
