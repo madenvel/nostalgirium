@@ -142,6 +142,8 @@ pub enum Input {
     LoadTap(Vec<u8>),
     /// Start/pause real-time tape playback.
     TapeToggle,
+    /// Cold-boot as the given machine model.
+    SetModel(Model),
     Reset,
 }
 
