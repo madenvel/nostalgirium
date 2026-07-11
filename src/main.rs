@@ -8,6 +8,7 @@
 //!   nostalgirium [BIND_ADDR]         default 127.0.0.1:8080
 //!   nostalgirium --selftest [FRAMES] run headless, dump the screen as ASCII
 
+mod ay;
 mod machine;
 mod ws;
 mod z80;
@@ -109,6 +110,11 @@ fn main() {
 
     if args.iter().any(|a| a == "--banktest") {
         banktest();
+        return;
+    }
+
+    if args.iter().any(|a| a == "--aytest") {
+        aytest();
         return;
     }
 
@@ -422,6 +428,68 @@ fn banktest() {
         println!("  bank {}: {:02X} (want {:02X}) {}", bank, got, want, if pass { "OK" } else { "FAIL" });
     }
     println!("128K banking + paging lock: {}", if ok { "ALL OK" } else { "FAILURES" });
+}
+
+/// Headless AY check: program the chip for a ~438 Hz square wave on
+/// channel A (period 253) at full volume and verify the rendered audio
+/// carries a tone of that frequency and sensible amplitude.
+fn aytest() {
+    let mut spec = Spectrum::new(&[], Model::Spectrum128);
+    #[rustfmt::skip]
+    let prog: &[u8] = &[
+        0x01, 0xFD, 0xFF,       // ld bc,0xFFFD
+        0x3E, 0x07,             // ld a,7
+        0xED, 0x79,             // out (c),a       ; select mixer
+        0x06, 0xBF,             // ld b,0xBF       ; -> 0xBFFD
+        0x3E, 0x3E,             // ld a,0x3E       ; tone A only
+        0xED, 0x79,             // out (c),a
+        0x06, 0xFF,             // ld b,0xFF
+        0x3E, 0x00,             // ld a,0
+        0xED, 0x79,             // out (c),a       ; select tone A period low
+        0x06, 0xBF,             // ld b,0xBF
+        0x3E, 0xFD,             // ld a,0xFD       ; period 253 -> ~438 Hz
+        0xED, 0x79,             // out (c),a
+        0x06, 0xFF,             // ld b,0xFF
+        0x3E, 0x08,             // ld a,8
+        0xED, 0x79,             // out (c),a       ; select volume A
+        0x06, 0xBF,             // ld b,0xBF
+        0x3E, 0x0F,             // ld a,0x0F       ; full fixed volume
+        0xED, 0x79,             // out (c),a
+        0x18, 0xFE,             // jr $
+    ];
+    for (i, &b) in prog.iter().enumerate() {
+        spec.board.poke(0x8000 + i as u16, b);
+    }
+    spec.cpu.pc = 0x8000;
+    for _ in 0..3 {
+        spec.run_frame(); // let the writes + DC blocker settle
+    }
+    let mut crossings = 0u32;
+    let mut sumsq = 0f64;
+    let mut n = 0u32;
+    let mut prev_pos = false;
+    const FRAMES: u32 = 5;
+    for _ in 0..FRAMES {
+        let fr = spec.run_frame();
+        for &s in &fr.audio {
+            let pos = s > 0.0;
+            if n > 0 && pos != prev_pos {
+                crossings += 1;
+            }
+            prev_pos = pos;
+            sumsq += (s as f64) * (s as f64);
+            n += 1;
+        }
+    }
+    let rms = (sumsq / n as f64).sqrt();
+    // 1_773_450 Hz / (16 * 253) ≈ 438 Hz -> ~17.5 crossings per 20 ms frame.
+    let expect = (2.0 * 438.1 * FRAMES as f64 * 881.0 / 44_068.0).round() as u32;
+    let cross_ok = crossings >= expect * 8 / 10 && crossings <= expect * 12 / 10;
+    let rms_ok = rms > 0.03;
+    println!("AY tone A: {} zero crossings over {} frames (expect ≈{}) {}",
+        crossings, FRAMES, expect, if cross_ok { "OK" } else { "FAIL" });
+    println!("AY level: rms {:.4} {}", rms, if rms_ok { "OK" } else { "FAIL" });
+    println!("AY: {}", if cross_ok && rms_ok { "ALL OK" } else { "FAILURES" });
 }
 
 /// Type a BASIC line via the keyboard matrix and confirm it executes,
