@@ -1,5 +1,6 @@
-//! The ZX Spectrum 48K machine: memory map, ULA (display + 50 Hz
-//! interrupt), the single I/O port (0xFE), keyboard matrix and beeper.
+//! The ZX Spectrum machine (48K and 128K): memory map with 128K bank
+//! paging, ULA (display + 50 Hz interrupt), I/O ports, keyboard matrix
+//! and beeper.
 //!
 //! [`Board`] is the [`Bus`] the CPU talks to. [`Spectrum`] owns the CPU
 //! and the board and knows how to run exactly one video frame.
@@ -7,17 +8,71 @@
 use crate::z80::{Bus, Cpu};
 use std::collections::HashSet;
 
-// --- Timing ---------------------------------------------------------------
+// --- Machine models --------------------------------------------------------
 
-pub const CPU_HZ: u64 = 3_500_000;
-/// T-states per video frame on the 48K (312 scanlines * 224 T-states).
-pub const FRAME_TS: u64 = 69_888;
-/// Exact frame rate: 3_500_000 / 69_888 ≈ 50.08 Hz.
-pub const FPS: f64 = CPU_HZ as f64 / FRAME_TS as f64;
+/// Which Spectrum is emulated. Everything timing- and paging-dependent
+/// hangs off this. (When memory contention is added it belongs here too:
+/// the 48K contends 0x4000–0x7FFF, the 128K contends the odd RAM banks.)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Model {
+    Spectrum48,
+    Spectrum128,
+}
 
-/// T-state at which the top-left screen pixel is emitted (48K).
-const SCREEN_START_TS: i64 = 14_336;
-const TS_PER_LINE: i64 = 224;
+impl Model {
+    pub fn cpu_hz(self) -> u64 {
+        match self {
+            Model::Spectrum48 => 3_500_000,
+            Model::Spectrum128 => 3_546_900,
+        }
+    }
+
+    /// T-states per video frame: 312 lines × 224 on the 48K,
+    /// 311 lines × 228 on the 128K.
+    pub fn frame_ts(self) -> u64 {
+        match self {
+            Model::Spectrum48 => 69_888,
+            Model::Spectrum128 => 70_908,
+        }
+    }
+
+    /// T-state at which the top-left screen pixel is emitted.
+    fn screen_start_ts(self) -> i64 {
+        match self {
+            Model::Spectrum48 => 14_336,
+            Model::Spectrum128 => 14_361,
+        }
+    }
+
+    fn ts_per_line(self) -> i64 {
+        match self {
+            Model::Spectrum48 => 224,
+            Model::Spectrum128 => 228,
+        }
+    }
+
+    /// Exact frame rate: ≈ 50.08 Hz (48K) / ≈ 50.02 Hz (128K).
+    pub fn fps(self) -> f64 {
+        self.cpu_hz() as f64 / self.frame_ts() as f64
+    }
+
+    /// Playback rate for [`SAMPLES_PER_FRAME`] samples per frame.
+    pub fn audio_rate(self) -> f64 {
+        SAMPLES_PER_FRAME as f64 * self.fps()
+    }
+
+    /// Real-time duration of one frame (for the pacing loop).
+    pub fn frame_duration_ns(self) -> u64 {
+        self.frame_ts() * 1_000_000_000 / self.cpu_hz()
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Model::Spectrum48 => "48K",
+            Model::Spectrum128 => "128K",
+        }
+    }
+}
 
 // --- Display geometry -----------------------------------------------------
 
@@ -31,8 +86,6 @@ pub const HEIGHT: usize = SCREEN_H + 2 * BORDER_T; // 240
 // --- Audio ----------------------------------------------------------------
 
 pub const SAMPLES_PER_FRAME: usize = 881;
-/// Actual playback rate the client must use (≈ 44.12 kHz).
-pub const AUDIO_RATE: f64 = SAMPLES_PER_FRAME as f64 * FPS;
 
 /// The 16-entry Spectrum palette as RGB. Colour bit layout: bit0 blue,
 /// bit1 red, bit2 green; +8 selects the bright variant.
@@ -51,6 +104,28 @@ pub const PALETTE: [[u8; 3]; 16] = {
     }
     p
 };
+
+/// The JSON "config" message describing the stream to a client.
+pub fn config_json(model: Model) -> String {
+    let mut palette = String::from("[");
+    for (i, c) in PALETTE.iter().enumerate() {
+        if i > 0 {
+            palette.push(',');
+        }
+        palette.push_str(&format!("[{},{},{}]", c[0], c[1], c[2]));
+    }
+    palette.push(']');
+    format!(
+        "{{\"type\":\"config\",\"model\":\"{}\",\"width\":{},\"height\":{},\"fps\":{:.4},\"sampleRate\":{:.2},\"samplesPerFrame\":{},\"palette\":{}}}",
+        model.name(),
+        WIDTH,
+        HEIGHT,
+        model.fps(),
+        model.audio_rate(),
+        SAMPLES_PER_FRAME,
+        palette
+    )
+}
 
 /// Input arriving from a connected client.
 pub enum Input {
@@ -102,9 +177,18 @@ impl Tape {
     }
 }
 
-/// The Spectrum bus: 64K address space, ULA state and I/O.
+/// The Spectrum bus: ROM + banked RAM, ULA state and I/O.
 pub struct Board {
-    mem: [u8; 0x10000],
+    pub model: Model,
+    /// ROM image: 16 KiB (48K) or 2 × 16 KiB (128K editor + 48K BASIC),
+    /// zero-padded to 32 KiB.
+    rom: Box<[u8]>,
+    /// 8 RAM banks × 16 KiB. The 48K uses banks 5, 2, 0 (fixed mapping).
+    ram: Box<[u8]>,
+    /// Last write to port 0x7FFD (128K paging latch): bits 0-2 RAM bank at
+    /// 0xC000, bit 3 shadow screen (bank 7), bit 4 ROM select, bit 5 locks
+    /// the latch until reset. Stays 0 on the 48K.
+    paging: u8,
     /// Current absolute T-state within the frame (updated by the run loop
     /// before each CPU step) — used to timestamp border/beeper changes.
     pub now: u64,
@@ -135,11 +219,15 @@ pub struct Board {
 }
 
 impl Board {
-    pub fn new(rom: &[u8]) -> Self {
-        let mut mem = [0u8; 0x10000];
-        mem[..rom.len()].copy_from_slice(rom);
+    pub fn new(rom: &[u8], model: Model) -> Self {
+        let mut r = vec![0u8; 0x8000];
+        let n = rom.len().min(0x8000);
+        r[..n].copy_from_slice(&rom[..n]);
         Board {
-            mem,
+            model,
+            rom: r.into_boxed_slice(),
+            ram: vec![0u8; 8 * 0x4000].into_boxed_slice(),
+            paging: 0,
             now: 0,
             border: 7,
             speaker: 0,
@@ -155,9 +243,70 @@ impl Board {
         }
     }
 
-    /// Debug read of raw memory (used by the self-test).
+    // --- memory map ---------------------------------------------------------
+
+    /// Offset of the currently paged ROM within `rom`.
+    fn rom_base(&self) -> usize {
+        if self.model == Model::Spectrum128 && self.paging & 0x10 != 0 {
+            0x4000
+        } else {
+            0
+        }
+    }
+
+    /// RAM bank currently paged at 0xC000.
+    fn top_bank(&self) -> usize {
+        if self.model == Model::Spectrum128 {
+            (self.paging & 7) as usize
+        } else {
+            0
+        }
+    }
+
+    /// RAM bank the ULA displays (bank 7 when the shadow screen is selected).
+    fn screen_bank(&self) -> usize {
+        if self.model == Model::Spectrum128 && self.paging & 8 != 0 {
+            7
+        } else {
+            5
+        }
+    }
+
+    /// Is the 48K BASIC ROM the one currently executing? The tape trap must
+    /// only fire inside that ROM — on the 128K it is ROM 1.
+    pub fn rom48_active(&self) -> bool {
+        self.model == Model::Spectrum48 || self.paging & 0x10 != 0
+    }
+
+    /// Restore the power-on paging state (ROM 0, bank 0, normal screen);
+    /// this also clears the lock bit, which only reset can.
+    pub fn reset_paging(&mut self) {
+        self.paging = 0;
+    }
+
+    fn mem_read(&self, addr: u16) -> u8 {
+        let a = addr as usize;
+        match a >> 14 {
+            0 => self.rom[self.rom_base() + (a & 0x3fff)],
+            1 => self.ram[5 * 0x4000 + (a & 0x3fff)],
+            2 => self.ram[2 * 0x4000 + (a & 0x3fff)],
+            _ => self.ram[self.top_bank() * 0x4000 + (a & 0x3fff)],
+        }
+    }
+
+    /// Debug read of memory as the CPU sees it (used by the self-tests).
     pub fn peek(&self, addr: u16) -> u8 {
-        self.mem[addr as usize]
+        self.mem_read(addr)
+    }
+
+    /// Debug write through the CPU's memory map (used by the self-tests).
+    pub fn poke(&mut self, addr: u16, val: u8) {
+        self.write(addr, val);
+    }
+
+    /// Debug read of a byte inside a specific RAM bank (self-tests).
+    pub fn peek_bank(&self, bank: usize, off: usize) -> u8 {
+        self.ram[bank * 0x4000 + off]
     }
 
     /// Debug I/O read (used by the keyboard-matrix self-test).
@@ -244,10 +393,13 @@ impl Board {
         self.border = c & 7;
     }
 
-    /// Load 48 KiB of RAM (0x4000..0xFFFF) from a snapshot body.
+    /// Load 48 KiB of RAM (0x4000..0xFFFF) from a snapshot body, through
+    /// the current bank mapping.
     pub fn load_ram48(&mut self, ram: &[u8]) {
         let n = ram.len().min(0xC000);
-        self.mem[0x4000..0x4000 + n].copy_from_slice(&ram[..n]);
+        for (i, &b) in ram[..n].iter().enumerate() {
+            self.write(0x4000 + i as u16, b);
+        }
     }
 
     fn recompute_keyboard(&mut self) {
@@ -264,8 +416,9 @@ impl Board {
 
     /// Map an output row to the T-state at which its scanline begins.
     fn row_tstate(&self, out_row: usize) -> u64 {
-        let t = SCREEN_START_TS + (out_row as i64 - BORDER_T as i64) * TS_PER_LINE;
-        t.clamp(0, FRAME_TS as i64 - 1) as u64
+        let t = self.model.screen_start_ts()
+            + (out_row as i64 - BORDER_T as i64) * self.model.ts_per_line();
+        t.clamp(0, self.model.frame_ts() as i64 - 1) as u64
     }
 
     fn border_at(&self, t: u64) -> u8 {
@@ -292,18 +445,19 @@ impl Board {
                 *px = col;
             }
         }
-        // Screen over the border.
+        // Screen over the border (from the displayed bank — 5, or the
+        // 128K shadow screen in bank 7).
+        let sb = self.screen_bank() * 0x4000;
         for sy in 0..SCREEN_H {
             let out_y = BORDER_T + sy;
             for cx in 0..32 {
-                let pix_addr = 0x4000
-                    | ((sy & 0x07) << 8)
+                let pix_off = ((sy & 0x07) << 8)
                     | ((sy & 0x38) << 2)
                     | ((sy & 0xc0) << 5)
                     | cx;
-                let attr_addr = 0x5800 + (sy >> 3) * 32 + cx;
-                let bits = self.mem[pix_addr];
-                let attr = self.mem[attr_addr];
+                let attr_off = 0x1800 + (sy >> 3) * 32 + cx;
+                let bits = self.ram[sb + pix_off];
+                let attr = self.ram[sb + attr_off];
                 let mut ink = attr & 0x07;
                 let mut paper = (attr >> 3) & 0x07;
                 let bright = (attr >> 6) & 1;
@@ -324,10 +478,11 @@ impl Board {
     /// Render this frame's beeper waveform as bipolar f32 samples.
     pub fn render_audio(&self, out: &mut [f32]) {
         debug_assert_eq!(out.len(), SAMPLES_PER_FRAME);
+        let frame_ts = self.model.frame_ts();
         let mut ei = 0;
         let ev = &self.speaker_events;
         for (i, s) in out.iter_mut().enumerate() {
-            let t = (i as u64 * FRAME_TS) / SAMPLES_PER_FRAME as u64;
+            let t = (i as u64 * frame_ts) / SAMPLES_PER_FRAME as u64;
             while ei + 1 < ev.len() && ev[ei + 1].0 <= t {
                 ei += 1;
             }
@@ -340,13 +495,16 @@ impl Board {
 
 impl Bus for Board {
     fn read(&mut self, addr: u16) -> u8 {
-        self.mem[addr as usize]
+        self.mem_read(addr)
     }
 
     fn write(&mut self, addr: u16, val: u8) {
-        // Lower 16K is ROM — ignore writes.
-        if addr >= 0x4000 {
-            self.mem[addr as usize] = val;
+        let a = addr as usize;
+        match a >> 14 {
+            0 => {} // ROM — ignore writes
+            1 => self.ram[5 * 0x4000 + (a & 0x3fff)] = val,
+            2 => self.ram[2 * 0x4000 + (a & 0x3fff)] = val,
+            _ => self.ram[self.top_bank() * 0x4000 + (a & 0x3fff)] = val,
         }
     }
 
@@ -391,6 +549,11 @@ impl Bus for Board {
                 self.speaker_events.push((self.now, level));
             }
         }
+        // 128K paging latch at 0x7FFD (decoded as A15=0, A1=0). Bit 5 locks
+        // the latch until reset (used to turn the machine into a 48K).
+        if self.model == Model::Spectrum128 && port & 0x8002 == 0 && self.paging & 0x20 == 0 {
+            self.paging = val & 0x3f;
+        }
     }
 }
 
@@ -411,12 +574,12 @@ pub struct Spectrum {
 }
 
 impl Spectrum {
-    pub fn new(rom: &[u8]) -> Self {
+    pub fn new(rom: &[u8], model: Model) -> Self {
         let mut cpu = Cpu::new();
         cpu.reset();
         Spectrum {
             cpu,
-            board: Board::new(rom),
+            board: Board::new(rom, model),
             frame_no: 0,
             video: vec![0u8; WIDTH * HEIGHT],
             audio: vec![0f32; SAMPLES_PER_FRAME],
@@ -424,8 +587,13 @@ impl Spectrum {
         }
     }
 
+    pub fn model(&self) -> Model {
+        self.board.model
+    }
+
     pub fn reset(&mut self) {
         self.cpu.reset();
+        self.board.reset_paging();
     }
 
     /// Render the current screen into an indexed buffer (used by the
@@ -624,19 +792,22 @@ impl Spectrum {
 
     /// Run one full video frame and return the rendered result.
     pub fn run_frame(&mut self) -> Frame {
+        let frame_ts = self.board.model.frame_ts();
         self.board.tick_taps();
         self.board.begin_frame();
         // The frame's interrupt fires at its start (ROM sits in HALT waiting).
         self.cpu.interrupt(&mut self.board);
-        while self.cpu.tstates < FRAME_TS {
+        while self.cpu.tstates < frame_ts {
             // Instant tape load: intercept the ROM's LD-BYTES entry (0x0556).
-            if self.tape.is_some() && self.cpu.pc == 0x0556 {
+            // Only when the 48K BASIC ROM is the one executing — on the 128K
+            // that address is data in ROM 0 (the editor/menu).
+            if self.tape.is_some() && self.cpu.pc == 0x0556 && self.board.rom48_active() {
                 self.tape_trap();
             }
             self.board.now = self.cpu.tstates;
             self.cpu.step(&mut self.board);
         }
-        self.cpu.tstates -= FRAME_TS;
+        self.cpu.tstates -= frame_ts;
 
         let flash = (self.frame_no >> 4) & 1 != 0; // swap every 16 frames
         self.board.render_indexed(&mut self.video, flash);

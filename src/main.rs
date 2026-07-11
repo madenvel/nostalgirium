@@ -12,50 +12,103 @@ mod machine;
 mod ws;
 mod z80;
 
-use machine::{Spectrum, HEIGHT, PALETTE, WIDTH};
+use machine::{Model, Spectrum, HEIGHT, PALETTE, WIDTH};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Load the 48 KiB ZX Spectrum 48K ROM at runtime (it is not bundled — see
-/// `roms/README.md`). Search order: `$NOSTALGIRIUM_ROM`, then `roms/48.rom`
-/// relative to the current directory, then relative to the executable.
-fn load_rom() -> Vec<u8> {
+/// The ROM images available to the emulator (they are not bundled — see
+/// `roms/README.md`). The 48K ROM is required; the 128K ROM is optional
+/// and only needed to run 128K software.
+struct Roms {
+    r48: Vec<u8>,
+    r128: Option<Vec<u8>>,
+}
+
+impl Roms {
+    fn get(&self, model: Model) -> Option<&[u8]> {
+        match model {
+            Model::Spectrum48 => Some(&self.r48),
+            Model::Spectrum128 => self.r128.as_deref(),
+        }
+    }
+}
+
+/// Find a ROM image: `$<env>`, then `roms/<name>` relative to the current
+/// directory, then relative to the executable.
+fn find_rom(env: &str, name: &str, size: usize) -> Option<Vec<u8>> {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(path) = std::env::var("NOSTALGIRIUM_ROM") {
+    if let Ok(path) = std::env::var(env) {
         candidates.push(path.into());
     }
-    candidates.push("roms/48.rom".into());
+    candidates.push(format!("roms/{}", name).into());
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("roms/48.rom"));
+            candidates.push(dir.join("roms").join(name));
             // Also check up from target/release/ during `cargo run`.
-            candidates.push(dir.join("../../roms/48.rom"));
+            candidates.push(dir.join("../../roms").join(name));
         }
     }
 
     for path in &candidates {
         match std::fs::read(path) {
-            Ok(bytes) if bytes.len() == 16384 => {
+            Ok(bytes) if bytes.len() == size => {
                 eprintln!("[rom] loaded {} ({} bytes)", path.display(), bytes.len());
-                return bytes;
+                return Some(bytes);
             }
-            Ok(bytes) => eprintln!("[rom] {} is {} bytes, expected 16384", path.display(), bytes.len()),
+            Ok(bytes) => eprintln!("[rom] {} is {} bytes, expected {}", path.display(), bytes.len(), size),
             Err(_) => {}
         }
     }
+    None
+}
 
-    eprintln!("[rom] no 48K ROM found. Place the 16 KiB image at roms/48.rom");
-    eprintln!("       or set NOSTALGIRIUM_ROM=/path/to/48.rom  (see roms/README.md).");
-    std::process::exit(1);
+fn load_roms() -> Roms {
+    let r48 = find_rom("NOSTALGIRIUM_ROM", "48.rom", 16384).unwrap_or_else(|| {
+        eprintln!("[rom] no 48K ROM found. Place the 16 KiB image at roms/48.rom");
+        eprintln!("       or set NOSTALGIRIUM_ROM=/path/to/48.rom  (see roms/README.md).");
+        std::process::exit(1);
+    });
+    // The 128K ROM (32 KiB: editor + 48K BASIC) is optional.
+    let r128 = find_rom("NOSTALGIRIUM_ROM128", "128.rom", 32768);
+    Roms { r48, r128 }
+}
+
+fn require_128(roms: &Roms) -> &[u8] {
+    roms.get(Model::Spectrum128).unwrap_or_else(|| {
+        eprintln!("[rom] 128K mode needs the 32 KiB 128K ROM at roms/128.rom");
+        eprintln!("       or NOSTALGIRIUM_ROM128=/path/to/128.rom  (see roms/README.md).");
+        std::process::exit(1);
+    })
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let rom = load_rom();
+    let roms = load_roms();
+    let rom = roms.r48.clone();
+
+    // Machine model: --model 48 (default) or --model 128.
+    let model = match args
+        .iter()
+        .position(|a| a == "--model")
+        .and_then(|i| args.get(i + 1))
+        .map(|s| s.as_str())
+    {
+        None | Some("48") => Model::Spectrum48,
+        Some("128") => Model::Spectrum128,
+        Some(other) => {
+            eprintln!("unknown --model {:?} (use 48 or 128)", other);
+            std::process::exit(1);
+        }
+    };
 
     if args.iter().any(|a| a == "--keytest") {
         keytest(&rom);
+        return;
+    }
+
+    if args.iter().any(|a| a == "--banktest") {
+        banktest();
         return;
     }
 
@@ -63,7 +116,7 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--loadtest" || a == "--snatest") {
         let path = args.get(i + 1).expect("--loadtest needs a path");
         let data = std::fs::read(path).expect("read file");
-        let mut spec = Spectrum::new(&rom);
+        let mut spec = Spectrum::new(&rom, Model::Spectrum48);
         for _ in 0..50 {
             spec.run_frame();
         }
@@ -107,7 +160,7 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--gametest") {
         let path = args.get(i + 1).expect("--gametest needs a path");
         let data = std::fs::read(path).expect("read file");
-        let mut spec = Spectrum::new(&rom);
+        let mut spec = Spectrum::new(&rom, Model::Spectrum48);
         for _ in 0..50 {
             spec.run_frame();
         }
@@ -124,7 +177,7 @@ fn main() {
         println!("input probe (fresh load per key; tap key, then measure persistent change):");
         for key in keys {
             // Fresh machine per key so effects are isolated.
-            let mut s = Spectrum::new(&rom);
+            let mut s = Spectrum::new(&rom, Model::Spectrum48);
             for _ in 0..50 { s.run_frame(); }
             let _ = if path.to_lowercase().ends_with(".z80") { s.load_z80(&data) } else { s.load_sna(&data) };
             for _ in 0..150 { s.run_frame(); }
@@ -145,7 +198,7 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--taptest") {
         let path = args.get(i + 1).expect("--taptest needs a path");
         let data = std::fs::read(path).expect("read tap");
-        let mut spec = Spectrum::new(&rom);
+        let mut spec = Spectrum::new(&rom, Model::Spectrum48);
         for _ in 0..80 {
             spec.run_frame();
         }
@@ -203,6 +256,11 @@ fn main() {
         }
     }
 
+    // Fail early if 128K mode was requested without the ROM to run it.
+    if model == Model::Spectrum128 {
+        require_128(&roms);
+    }
+
     let broadcaster = ws::Broadcaster::new();
     let inputs = ws::InputQueue::new();
 
@@ -210,14 +268,13 @@ fn main() {
     {
         let bc = broadcaster.clone();
         let iq = inputs.clone();
-        let rom = rom.clone();
         thread::Builder::new()
             .name("emulator".into())
-            .spawn(move || emulator_loop(&rom, startup, bc, iq))
+            .spawn(move || emulator_loop(roms, model, startup, bc, iq))
             .expect("spawn emulator thread");
     }
 
-    eprintln!("nostalgirium ZX Spectrum 48K");
+    eprintln!("nostalgirium ZX Spectrum {}", model.name());
     eprintln!("  open http://{}/ in a browser (or connect a WebSocket client)", addr);
     if let Err(e) = ws::serve(&addr, broadcaster, inputs) {
         eprintln!("server error: {}", e);
@@ -225,14 +282,20 @@ fn main() {
     }
 }
 
-/// Auto-type `LOAD ""` + ENTER via the key matrix (J = LOAD keyword,
-/// SYM SHIFT + P = `"`), so an inserted tape starts loading on its own.
+/// Auto-start tape loading. 48K: type `LOAD ""` + ENTER via the key matrix
+/// (J = LOAD keyword, SYM SHIFT + P = `"`). 128K: the boot menu's first
+/// entry is the Tape Loader, so a single ENTER starts it.
 fn type_load_command(spec: &mut Spectrum) {
     fn press(spec: &mut Spectrum, codes: &[&str]) {
         for c in codes { spec.board.apply_key(c, true); }
         for _ in 0..5 { spec.run_frame(); }
         for c in codes { spec.board.apply_key(c, false); }
         for _ in 0..7 { spec.run_frame(); }
+    }
+    if spec.model() == Model::Spectrum128 {
+        press(spec, &["Enter"]);             // menu: Tape Loader
+        for _ in 0..25 { spec.run_frame(); }
+        return;
     }
     press(spec, &["ShiftLeft"]);            // prime the keyboard debounce (types nothing)
     press(spec, &["KeyJ"]);                 // LOAD keyword
@@ -249,24 +312,28 @@ fn report(kind: &str, len: usize, res: Result<(), String>) {
     }
 }
 
-fn emulator_loop(rom: &[u8], startup: Option<(String, Vec<u8>)>, bc: Arc<ws::Broadcaster>, iq: Arc<ws::InputQueue>) {
-    let mut spec = Spectrum::new(rom);
+fn emulator_loop(roms: Roms, model: Model, startup: Option<(String, Vec<u8>)>, bc: Arc<ws::Broadcaster>, iq: Arc<ws::InputQueue>) {
+    let mut spec = Spectrum::new(roms.get(model).expect("ROM presence checked at startup"), model);
+    bc.publish_config(&machine::config_json(model));
+
     if let Some((kind, data)) = startup {
-        // Let the ROM initialise the system before we touch it.
-        for _ in 0..80 {
+        // Let the ROM initialise the system before we touch it (the 128K
+        // takes longer to reach its boot menu).
+        let boot = if model == Model::Spectrum128 { 200 } else { 80 };
+        for _ in 0..boot {
             spec.run_frame();
         }
         match kind.as_str() {
             "z80" => report("z80", data.len(), spec.load_z80(&data)),
             "tap" => {
                 report("tap", data.len(), spec.load_tap(&data));
-                type_load_command(&mut spec); // auto-type LOAD ""
+                type_load_command(&mut spec); // auto-start loading
             }
             _ => report("sna", data.len(), spec.load_sna(&data)),
         }
     }
-    // One frame = 69888 T-states / 3.5 MHz = 19.968 ms exactly.
-    let frame_dur = Duration::from_nanos(19_968_000);
+    // One frame = frame_ts / cpu_hz (19.968 ms on the 48K).
+    let frame_dur = Duration::from_nanos(spec.model().frame_duration_ns());
     let mut next = Instant::now() + frame_dur;
 
     loop {
@@ -309,10 +376,58 @@ fn emulator_loop(rom: &[u8], startup: Option<(String, Vec<u8>)>, bc: Arc<ws::Bro
     }
 }
 
+/// Headless 128K banking check. Runs a small machine-code program (no ROM
+/// needed) that pages each RAM bank at 0xC000 via port 0x7FFD and writes a
+/// marker byte into it, then sets the paging lock bit and verifies further
+/// paging writes are ignored.
+fn banktest() {
+    let mut spec = Spectrum::new(&[], Model::Spectrum128);
+    #[rustfmt::skip]
+    let prog: &[u8] = &[
+        0x01, 0xFD, 0x7F,       // ld bc,0x7FFD
+        0x16, 0x00,             // ld d,0
+        // loop:
+        0x7A,                   // ld a,d
+        0xED, 0x79,             // out (c),a       ; page bank D at 0xC000
+        0x7A,                   // ld a,d
+        0xC6, 0xB0,             // add a,0xB0
+        0x32, 0x00, 0xC0,       // ld (0xC000),a   ; marker 0xB0+bank
+        0x14,                   // inc d
+        0x7A,                   // ld a,d
+        0xFE, 0x08,             // cp 8
+        0x20, 0xF1,             // jr nz,loop
+        0x3E, 0x25,             // ld a,0x25       ; lock bit + bank 5
+        0xED, 0x79,             // out (c),a
+        0x3E, 0x01,             // ld a,1
+        0xED, 0x79,             // out (c),a       ; locked: must be ignored
+        0x3E, 0x99,             // ld a,0x99
+        0x32, 0x00, 0xC0,       // ld (0xC000),a   ; bank 5 iff the lock held
+        0x18, 0xFE,             // jr $
+    ];
+    for (i, &b) in prog.iter().enumerate() {
+        spec.board.poke(0x8000 + i as u16, b);
+    }
+    spec.cpu.pc = 0x8000;
+    for _ in 0..3 {
+        spec.run_frame();
+    }
+    let mut ok = true;
+    for bank in 0..8usize {
+        // Bank 5 is overwritten by the post-lock store; the rest keep their
+        // loop markers. A lock failure would leave 0x99 in bank 1 instead.
+        let want = if bank == 5 { 0x99 } else { 0xB0 + bank as u8 };
+        let got = spec.board.peek_bank(bank, 0);
+        let pass = got == want;
+        ok &= pass;
+        println!("  bank {}: {:02X} (want {:02X}) {}", bank, got, want, if pass { "OK" } else { "FAIL" });
+    }
+    println!("128K banking + paging lock: {}", if ok { "ALL OK" } else { "FAILURES" });
+}
+
 /// Type a BASIC line via the keyboard matrix and confirm it executes,
 /// validating the whole input path (host key -> matrix -> ROM scan).
 fn keytest(rom: &[u8]) {
-    let mut spec = Spectrum::new(rom);
+    let mut spec = Spectrum::new(rom, Model::Spectrum48);
     for _ in 0..80 {
         spec.run_frame(); // boot to the K cursor
     }
@@ -369,7 +484,7 @@ fn keytest(rom: &[u8]) {
         ("Digit1", 0xF7FE, 0),      // row3 bit0
         ("KeyB", 0x7FFE, 4),        // row7 bit4
     ];
-    let mut fresh = Spectrum::new(rom);
+    let mut fresh = Spectrum::new(rom, Model::Spectrum48);
     let mut all_ok = true;
     for &(code, port, bit) in checks {
         fresh.board.apply_key(code, true);
@@ -454,7 +569,7 @@ fn print_screen(fb: &[u8]) {
 /// Headless boot check: run N frames and print the screen as ASCII art plus
 /// some statistics, so the emulator can be validated without a browser.
 fn selftest(rom: &[u8], frames: u64) {
-    let mut spec = Spectrum::new(rom);
+    let mut spec = Spectrum::new(rom, Model::Spectrum48);
     let mut last = None;
     for _ in 0..frames {
         last = Some(spec.run_frame());

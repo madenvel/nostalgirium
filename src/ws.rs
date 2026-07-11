@@ -5,7 +5,7 @@
 //! writing frames (blocking on a [`Broadcaster`] condvar) and one reader
 //! thread per connection turning key messages into [`Input`] events.
 
-use crate::machine::{self, Input};
+use crate::machine::Input;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -21,6 +21,11 @@ struct Shared {
     generation: u64,
     video: Arc<Vec<u8>>, // full WS binary frame, ready to write
     audio: Arc<Vec<u8>>,
+    /// The JSON config as a ready-to-write WS text frame. Re-published when
+    /// the stream parameters change (e.g. a snapshot switches the model);
+    /// each client sends it once per `config_gen`.
+    config: Arc<Vec<u8>>,
+    config_gen: u64,
 }
 
 pub struct Broadcaster {
@@ -35,6 +40,8 @@ impl Broadcaster {
                 generation: 0,
                 video: Arc::new(Vec::new()),
                 audio: Arc::new(Vec::new()),
+                config: Arc::new(Vec::new()),
+                config_gen: 0,
             }),
             cv: Condvar::new(),
         })
@@ -49,13 +56,23 @@ impl Broadcaster {
         self.cv.notify_all();
     }
 
-    /// Block until a newer frame than `last` is available.
-    fn wait(&self, last: u64) -> (u64, Arc<Vec<u8>>, Arc<Vec<u8>>) {
+    /// Publish (or re-publish) the JSON config sent to every client.
+    pub fn publish_config(&self, json: &str) {
+        let mut s = self.inner.lock().unwrap();
+        s.generation += 1;
+        s.config = Arc::new(build_frame(OP_TEXT, json.as_bytes()));
+        s.config_gen += 1;
+        self.cv.notify_all();
+    }
+
+    /// Block until anything newer than `last` is available.
+    #[allow(clippy::type_complexity)]
+    fn wait(&self, last: u64) -> (u64, u64, Arc<Vec<u8>>, Arc<Vec<u8>>, Arc<Vec<u8>>) {
         let mut s = self.inner.lock().unwrap();
         while s.generation == last {
             s = self.cv.wait(s).unwrap();
         }
-        (s.generation, s.video.clone(), s.audio.clone())
+        (s.generation, s.config_gen, s.config.clone(), s.video.clone(), s.audio.clone())
     }
 }
 
@@ -223,27 +240,6 @@ fn base64(data: &[u8]) -> String {
     s
 }
 
-/// The JSON "config" message describing the stream to the client.
-fn config_json() -> String {
-    let mut palette = String::from("[");
-    for (i, c) in machine::PALETTE.iter().enumerate() {
-        if i > 0 {
-            palette.push(',');
-        }
-        palette.push_str(&format!("[{},{},{}]", c[0], c[1], c[2]));
-    }
-    palette.push(']');
-    format!(
-        "{{\"type\":\"config\",\"width\":{},\"height\":{},\"fps\":{:.4},\"sampleRate\":{:.2},\"samplesPerFrame\":{},\"palette\":{}}}",
-        machine::WIDTH,
-        machine::HEIGHT,
-        machine::FPS,
-        machine::AUDIO_RATE,
-        machine::SAMPLES_PER_FRAME,
-        palette
-    )
-}
-
 // --- Server ---------------------------------------------------------------
 
 pub fn serve(addr: &str, bc: Arc<Broadcaster>, iq: Arc<InputQueue>) -> std::io::Result<()> {
@@ -317,10 +313,6 @@ fn handle_client(stream: TcpStream, bc: Arc<Broadcaster>, iq: Arc<InputQueue>) -
     let writer = Arc::new(Mutex::new(stream));
     writer.lock().unwrap().write_all(resp.as_bytes())?;
 
-    // Send the config message immediately.
-    let cfg = build_frame(OP_TEXT, config_json().as_bytes());
-    writer.lock().unwrap().write_all(&cfg)?;
-
     let alive = Arc::new(AtomicBool::new(true));
 
     // Reader thread: key events + control frames.
@@ -362,15 +354,28 @@ fn handle_client(stream: TcpStream, bc: Arc<Broadcaster>, iq: Arc<InputQueue>) -
         });
     }
 
-    // Writer loop: push frames as they are produced.
+    // Writer loop: push frames as they are produced. The config goes out
+    // first (on connect, and again whenever it is re-published).
     let mut last_gen = 0;
+    let mut last_cfg = 0;
     while alive.load(Ordering::Relaxed) {
-        let (gen, video, audio) = bc.wait(last_gen);
+        let (gen, cfg_gen, cfg, video, audio) = bc.wait(last_gen);
         last_gen = gen;
         let mut w = writer.lock().unwrap();
+        if cfg_gen != last_cfg && !cfg.is_empty() {
+            last_cfg = cfg_gen;
+            if w.write_all(&cfg).is_err() {
+                alive.store(false, Ordering::Relaxed);
+                break;
+            }
+        }
         // Audio first: it's tiny and latency-sensitive, so don't make it wait
         // behind the ~76 KB video frame in the socket buffer.
-        if w.write_all(&audio).is_err() || w.write_all(&video).is_err() {
+        if !audio.is_empty() && w.write_all(&audio).is_err() {
+            alive.store(false, Ordering::Relaxed);
+            break;
+        }
+        if !video.is_empty() && w.write_all(&video).is_err() {
             alive.store(false, Ordering::Relaxed);
             break;
         }
