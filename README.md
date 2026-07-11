@@ -1,10 +1,12 @@
 # nostalgirium
 
-A **ZX Spectrum 48K emulator backend** written in Rust with **zero external
-dependencies** (std only). It emulates the full Zilog Z80 CPU, the ULA
-(display, 50.08 Hz frame interrupt, border, keyboard, beeper), runs in real
-time, and streams video + audio to clients over a single **WebSocket**
-connection while receiving keyboard input and game snapshots the same way.
+A **ZX Spectrum 48K/128K emulator backend** written in Rust with **zero
+external dependencies** (std only). It emulates the full Zilog Z80 CPU, the
+ULA (display, 50 Hz frame interrupt, mid-scanline border, keyboard, beeper),
+the 128K's memory banking and **AY-3-8912** sound chip, and real-time tape
+playback. It runs in real time and streams video + audio to clients over a
+single **WebSocket** connection while receiving keyboard input and game
+snapshots the same way.
 
 The emulator is entirely a backend. A reference web frontend is included and
 served by the emulator itself, but any WebSocket client can drive it.
@@ -45,8 +47,9 @@ served by the emulator itself, but any WebSocket client can drive it.
 
 ```bash
 cargo build --release
-./target/release/nostalgirium              # serves http+ws on 127.0.0.1:8080
+./target/release/nostalgirium              # 48K, serves http+ws on 127.0.0.1:8080
 ./target/release/nostalgirium 0.0.0.0:9000 # custom bind address
+./target/release/nostalgirium --model 128  # boot the 128K (needs roms/128.rom)
 ```
 
 Then open **http://127.0.0.1:8080/** in a browser (Chrome/Firefox/Safari).
@@ -60,13 +63,17 @@ audio can play), and you should see the white boot screen with
 > `file://` URL — the page connects to `ws://<same-host>/`, which is empty
 > under `file://`.
 
-### The ROM
+### The ROMs
 
-The 48K ROM (16 KiB, SHA-1 `5ea7c2b8…a426a2`) is **not bundled** — it is
-copyright Amstrad plc, so you supply it yourself. Put a 16 KiB image at
-`roms/48.rom` (it ships with every Spectrum emulator and is widely available —
-see [`roms/README.md`](roms/README.md)). At startup nostalgirium looks for
-`$NOSTALGIRIUM_ROM`, then `roms/48.rom`:
+The ROMs are **not bundled** — they are copyright Amstrad plc, so you supply
+them yourself (they ship with every Spectrum emulator and are widely
+available — see [`roms/README.md`](roms/README.md)):
+
+- **`roms/48.rom`** (16 KiB, SHA-1 `5ea7c2b8…a426a2`) — required.
+  Override path with `$NOSTALGIRIUM_ROM`.
+- **`roms/128.rom`** (32 KiB: the 128 editor ROM followed by the 48K BASIC
+  ROM) — optional, only needed to run 128K software.
+  Override path with `$NOSTALGIRIUM_ROM128`.
 
 ```bash
 NOSTALGIRIUM_ROM=/path/to/48.rom ./target/release/nostalgirium
@@ -78,16 +85,22 @@ Three formats are supported — the two dominant snapshot formats and tapes:
 
 | Format | What it is | How it loads |
 |--------|------------|--------------|
-| `.SNA` | 48K snapshot (registers + 48 KiB RAM) | resumes instantly at the saved PC |
-| `.Z80` | snapshot, v1/v2/v3, RLE-compressed | resumes instantly at the saved PC |
-| `.TAP` | tape image (blocks of the SAVE format) | instant-loads on the next ROM `LOAD ""` |
+| `.SNA` | snapshot, 48K and 128K variants | resumes instantly at the saved PC |
+| `.Z80` | snapshot, v1/v2/v3, 48K and 128K, RLE-compressed | resumes instantly at the saved PC |
+| `.TAP` | tape image (blocks of the SAVE format) | instant-loads on the next ROM `LOAD ""`; custom loaders play in real time |
+
+Snapshots carry their machine model: loading a 128K snapshot on a 48K
+machine (or vice versa) switches the emulated model automatically — 128K
+snapshots restore the banking latch and the AY register file, so music
+carries on where it left off. (128K software needs `roms/128.rom`.)
 
 At startup:
 
 ```bash
 ./target/release/nostalgirium --sna game.sna
-./target/release/nostalgirium --z80 game.z80
-./target/release/nostalgirium --tap game.tap    # auto-types LOAD "" for you
+./target/release/nostalgirium --z80 game128.z80                 # 128K auto-detected
+./target/release/nostalgirium --tap game.tap                    # auto-types LOAD "" for you
+./target/release/nostalgirium --tap game.tap --tape-realtime    # authentic-speed loading
 ```
 
 At runtime, click **Load game…** in the web UI and pick a `.sna`/`.z80`/`.tap`
@@ -95,20 +108,35 @@ file (or send a binary tagged message — see the protocol below). Snapshots
 resume immediately; for a `.tap` the tape is *inserted* and loads when you type
 `LOAD ""` (J = LOAD, SYM SHIFT + P = `"`).
 
-**How TAP loading works:** rather than emulating the tape signal in real time
-(authentic, but ~4–5 minutes for a 48 KiB game), the emulator traps the ROM's
-`LD-BYTES` routine at `0x0556` and satisfies each block directly from the tape —
-so standard-speed `LOAD ""` is instant. Custom turbo/protected loaders that
-don't call the ROM routine aren't handled by the trap (those would need
-real-time pulse-level tape emulation).
+**How TAP loading works:** two mechanisms share the same tape position.
+
+1. **The trap (instant).** The emulator traps the ROM's `LD-BYTES` routine at
+   `0x0556` and satisfies each block directly from the tape, so standard
+   `LOAD ""` finishes immediately instead of taking ~4–5 minutes.
+2. **Real-time pulses.** The tape can also play as a genuine EAR pulse train
+   (standard SAVE timings) on bit 6 of port `0xFE`. Playback starts
+   automatically when a program polls the port hard for two consecutive
+   frames — i.e. a custom loader that bit-bangs the EAR line instead of
+   calling the ROM — and pauses itself after ~1 s of silence, keeping the
+   position for multiload games. The **Tape ▶/⏸** button (or the `TAPE`
+   message) toggles playback manually, and machine reset rewinds the tape.
+
+Because both mechanisms share the position, protected games whose BASIC stub
+loads via the ROM and whose main code uses a custom loader work end-to-end.
+Run with `--tape-realtime` to disable the trap entirely: every load then runs
+at authentic speed, with the classic border stripes and loading sound. (TAP
+carries no timing information, so loaders needing non-standard timings —
+true turbo `.TZX` releases — are still out of scope.)
 
 ## WebSocket protocol
 
-On connect the server sends one **text** message (JSON config):
+On connect the server sends one **text** message (JSON config); it is sent
+again if the stream parameters change (e.g. a snapshot switches the model,
+which nudges `fps`/`sampleRate`):
 
 ```json
-{ "type": "config", "width": 320, "height": 240, "fps": 50.0801,
-  "sampleRate": 44120.59, "samplesPerFrame": 881,
+{ "type": "config", "model": "48K", "width": 320, "height": 240,
+  "fps": 50.0801, "sampleRate": 44120.59, "samplesPerFrame": 881,
   "palette": [[0,0,0],[0,0,205], …16 RGB triples… ] }
 ```
 
@@ -126,7 +154,8 @@ Client → server messages:
 | `D:<code>` | text | key **down** (held until released) — e.g. `D:KeyA` |
 | `U:<code>` | text | key **up** |
 | `P:<code>` | text | momentary **tap** (down now, auto-released after a few frames — a full keypress in one message) |
-| `R` | text | reset the machine |
+| `R` | text | reset the machine (also rewinds the tape) |
+| `TAPE` | text | start/pause real-time tape playback |
 | `S`+bytes | binary | upload a `.SNA` snapshot to load |
 | `Z`+bytes | binary | upload a `.Z80` snapshot to load |
 | `T`+bytes | binary | insert a `.TAP` tape (loads on next `LOAD ""`) |
@@ -172,14 +201,24 @@ browser (used during development):
 ```bash
 ./target/release/nostalgirium --selftest 100       # boot, dump screen as ASCII + stats
 ./target/release/nostalgirium --keytest            # type "PRINT 42", verify output + matrix + beeper
+./target/release/nostalgirium --banktest           # 128K bank paging + lock bit (no ROM needed)
+./target/release/nostalgirium --aytest             # AY tone frequency + level check
+./target/release/nostalgirium --bordertest         # mid-scanline border rendering check
 
 python3 scripts/make_test_sna.py test.sna
 python3 scripts/make_test_z80.py test.z80          # v1 RLE-compressed
 python3 scripts/make_test_tap.py test.tap          # BASIC "10 BORDER 5", autostart
-./target/release/nostalgirium --loadtest game.z80 300  # load snapshot, run N frames, dump screen + I/O ports read
+python3 scripts/make_test_z80_128.py test128.z80   # 128K: self-verifying bank check
+python3 scripts/make_test_sna_128.py test128.sna   # 128K SNA variant of the same
+./target/release/nostalgirium --loadtest game.z80 300  # load snapshot (model auto-detected), run N frames
 ./target/release/nostalgirium --taptest  test.tap      # insert tape, auto-type LOAD "", verify it runs
+./target/release/nostalgirium --taptest-rt test.tap    # same but through real-time pulses + the real ROM loader
 ./target/release/nostalgirium --gametest game.z80      # probe which keys the game responds to (input diagnosis)
 ```
+
+The 128K self-tests run machine-code programs poked straight into RAM, so
+they need no 128K ROM; `--loadtest` on the 128K generators reports **border
+green** when the in-machine bank check passes.
 
 `--loadtest` also prints which **I/O ports** the game reads (keyboard `0xFE`,
 Kempston `0x1F`, …), and `--gametest` taps each control key from a fresh load
@@ -199,23 +238,36 @@ python3 scripts/wsupload_test.py test.sna         # upload a snapshot, confirm t
 - **Z80**: full documented instruction set + the commonly-used undocumented
   opcodes (IXH/IXL/IYH/IYL halves, SLL, DDCB/FDCB, undocumented flag copies
   F3/F5), IM 1 maskable interrupt with the EI one-instruction delay.
-- **Memory**: 16 KiB ROM (write-protected) + 48 KiB RAM.
+- **Machine models**: 48K (69888 T-states/frame → 50.08 Hz) and 128K
+  (3.5469 MHz, 70908 T-states/frame → 50.02 Hz), selected at startup or
+  automatically by the loaded snapshot.
+- **Memory**: 48K — 16 KiB ROM + 48 KiB RAM; 128K — 2×16 KiB ROMs + 8×16 KiB
+  RAM banks with the full `0x7FFD` paging latch (RAM bank at `0xC000`,
+  shadow screen in bank 7, ROM select, lock bit).
 - **ULA/display**: correct interleaved screen layout, ink/paper/bright/flash
-  attributes, per-scanline border, 69888 T-states/frame → 50.08 Hz.
+  attributes, border rendered at mid-scanline resolution (2 pixels per
+  T-state), per-model frame timing.
 - **Ports**: `0xFE` — border (bits 0–2), beeper/MIC (bits 3–4) on write;
-  keyboard (bits 0–4) on read.
-- **Beeper**: speaker transitions are timestamped per T-state and rendered to
-  a PCM waveform each frame.
+  keyboard (bits 0–4) and tape EAR (bit 6) on read. 128K: `0x7FFD` paging,
+  `0xFFFD`/`0xBFFD` AY register select/data.
+- **Sound**: beeper transitions timestamped per T-state; on the 128K the
+  **AY-3-8912** (3 tone channels, noise, envelopes, logarithmic DAC) is
+  synthesised at the real chip rate and mixed in; a DC blocker cleans up
+  the final PCM stream.
+- **Tape**: instant ROM-trap loading plus real-time pulse-level playback
+  with standard SAVE timings (see "How TAP loading works").
 
 ### Known simplifications
 
 - No **memory contention** (ULA cycle-stealing) — timing is accurate to the
   base T-state tables, which is enough for the ROM, BASIC, and the vast
-  majority of software; a few contention/border-timing demoscene effects
-  won't be cycle-exact.
-- Border effects are sampled per scanline (not mid-scanline).
-- `.TAP` loading uses a ROM trap (instant, standard loader). Turbo/protected
-  loaders would need real-time pulse-level tape emulation via the `EAR` bit.
+  majority of software; contention-dependent demoscene effects won't be
+  cycle-exact. This is the next accuracy step: it means charging each
+  memory access at its position *within* an instruction, and the contention
+  pattern belongs on `Model` (the 48K contends `0x4000–0x7FFF`, the 128K
+  its odd banks).
+- `.TAP` pulse playback always uses standard SAVE timings — TAP files carry
+  no timing data. True turbo loaders ship as `.TZX`, which isn't supported.
 - No live tape (`EAR`) audio input — the input-device scope is beeper +
   display + keyboard, as specified.
 
@@ -254,16 +306,18 @@ adds a build toolchain and overhead for no benefit.
 
 ```
 src/z80.rs       Z80 CPU core (Bus trait, full instruction set, interrupts)
-src/machine.rs   Spectrum: memory, ULA render, ports, keyboard, beeper,
-                 .SNA/.Z80 snapshots, .TAP tape (LD-BYTES trap)
+src/machine.rs   Spectrum: Model (48K/128K), banked memory, ULA render,
+                 ports, keyboard, beeper, .SNA/.Z80 snapshots, .TAP tape
+                 (LD-BYTES trap + real-time pulse player)
+src/ay.rs        AY-3-8912 sound chip (tone/noise/envelope synthesis)
 src/ws.rs        std-only WebSocket server + static file serving
 src/main.rs      entry point: emulator thread, real-time pacing, self-tests
 web/index.html   reference frontend (canvas + Web Audio + keyboard + loader)
-roms/            you provide roms/48.rom here (see roms/README.md)
+roms/            you provide roms/48.rom (+ roms/128.rom) here (see roms/README.md)
 scripts/         Python test clients + synthetic snapshot/tape generators
 ```
 
 ## License
 
-Source code is [MIT](LICENSE). The ZX Spectrum 48K ROM is **not** part of this
-repository (it is copyright Amstrad plc) — see [`roms/README.md`](roms/README.md).
+Source code is [MIT](LICENSE). The ZX Spectrum ROMs are **not** part of this
+repository (they are copyright Amstrad plc) — see [`roms/README.md`](roms/README.md).

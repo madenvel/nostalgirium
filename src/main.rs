@@ -1,11 +1,14 @@
-//! nostalgirium — a ZX Spectrum 48K emulator backend.
+//! nostalgirium — a ZX Spectrum 48K/128K emulator backend.
 //!
-//! Runs the Z80 + ULA in real time (~50.08 Hz) on a dedicated thread and
-//! streams palette-indexed video frames + beeper audio to browser clients
-//! over a single WebSocket connection, receiving keyboard input the same way.
+//! Runs the Z80 + ULA (+ AY on the 128K) in real time on a dedicated thread
+//! and streams palette-indexed video frames + audio to browser clients over
+//! a single WebSocket connection, receiving keyboard input the same way.
 //!
 //! Usage:
 //!   nostalgirium [BIND_ADDR]         default 127.0.0.1:8080
+//!   nostalgirium --model 128         boot the 128K (needs roms/128.rom)
+//!   nostalgirium --sna|--z80|--tap F load media at startup (model auto-detected)
+//!   nostalgirium --tape-realtime     disable the tape trap: authentic loading
 //!   nostalgirium --selftest [FRAMES] run headless, dump the screen as ASCII
 
 mod ay;

@@ -1,6 +1,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>nostalgirium — ZX Spectrum 48K</title>
+<title>nostalgirium — ZX Spectrum</title>
 <style>
   :root { color-scheme: dark; }
   body {
@@ -35,7 +35,7 @@
   #overlay .big { font-size: 22px; color: #e33; letter-spacing: .1em; }
 </style>
 
-<h1>nostalgirium <small>ZX Spectrum 48K</small></h1>
+<h1>nostalgirium <small id="modelTag">ZX Spectrum</small></h1>
 <canvas id="screen" width="320" height="240" tabindex="0"></canvas>
 <div id="bar">
   <span class="pill off" id="conn">● <b>connecting…</b></span>
@@ -44,6 +44,7 @@
   <button id="capsBtn">CAPS SHIFT</button>
   <button id="symBtn">SYM SHIFT</button>
   <button id="resetBtn">Reset</button>
+  <button id="tapeBtn" title="start/pause real-time tape playback">Tape ▶/⏸</button>
   <button id="loadBtn">Load game…</button>
   <input id="fileInput" type="file" accept=".sna,.z80,.tap" hidden>
 </div>
@@ -106,6 +107,9 @@
 
   function onConfig(c) {
     cfg = c;
+    const model = 'ZX Spectrum ' + (c.model || '48K');
+    document.getElementById('modelTag').textContent = model;
+    document.title = 'nostalgirium — ' + model;
     canvas.width = c.width;
     canvas.height = c.height;
     // Build the palette-index -> packed RGBA lookup.
@@ -135,7 +139,7 @@
   const MIN_LEAD = 0.025;  // ~25 ms scheduling headroom (localhost has low jitter)
   const MAX_LEAD = 0.07;   // cap the lead so latency can't ratchet up
   function onAudio(arrayBuffer) {
-    if (!audioCtx) return;
+    if (!audioCtx || !cfg) return;
     const now = audioCtx.currentTime;
     if (audioNext < now + MIN_LEAD) {
       audioNext = now + MIN_LEAD;         // underrun / first buffer
@@ -207,6 +211,7 @@
   stickyButton(document.getElementById('capsBtn'), 'ShiftLeft');
   stickyButton(document.getElementById('symBtn'), 'ControlLeft');
   document.getElementById('resetBtn').addEventListener('click', () => { send('R'); canvas.focus(); });
+  document.getElementById('tapeBtn').addEventListener('click', () => { send('TAPE'); canvas.focus(); });
 
   // ---- Load a game (.sna / .z80 / .tap) and upload it as a binary message.
   // Tag by extension: 'S' snapshot, 'Z' z80 snapshot, 'T' tape. A .tap then
