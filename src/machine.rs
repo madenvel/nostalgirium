@@ -583,9 +583,12 @@ impl Board {
     }
 
     /// Should the LD-BYTES trap fire? Only with a tape inserted, the trap
-    /// allowed, playback idle, and the 48K BASIC ROM executing.
+    /// allowed, the 48K BASIC ROM executing, and no pulse playback state at
+    /// all — a *paused* player still sits mid-block on a position `Tape.pos`
+    /// has already moved past, so trapping then would skip that block and
+    /// desynchronize the tape. Resuming playback (or rewinding) resolves it.
     pub fn tape_trap_ready(&self) -> bool {
-        self.tape.is_some() && self.trap_enabled && !self.playing && self.rom48_active()
+        self.tape.is_some() && self.trap_enabled && self.player.is_none() && self.rom48_active()
     }
 
     /// Hand the next tape block to the LD-BYTES trap.
@@ -744,7 +747,9 @@ impl Board {
             let row_ts = self.row_tstate(r) as i64;
             let row = &mut out[r * WIDTH..(r + 1) * WIDTH];
             for (x, px) in row.iter_mut().enumerate() {
-                let t = (row_ts + (x as i64 - BORDER_L as i64) / 2).max(0) as u64;
+                // Floor division: plain `/` rounds toward zero, which would
+                // misalign odd pixels left of the screen area by a T-state.
+                let t = (row_ts + (x as i64 - BORDER_L as i64).div_euclid(2)).max(0) as u64;
                 while ei + 1 < ev.len() && ev[ei + 1].0 <= t {
                     ei += 1;
                 }
