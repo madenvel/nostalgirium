@@ -356,6 +356,8 @@ fn main() {
     // real-time pulses (authentic speed, loading stripes and sound).
     let tape_realtime = args.iter().any(|a| a == "--tape-realtime");
 
+    let has_128 = roms.r128.is_some();
+
     // Emulator thread: runs forever at Spectrum rate, publishing frames.
     {
         let bc = broadcaster.clone();
@@ -366,7 +368,10 @@ fn main() {
             .expect("spawn emulator thread");
     }
 
-    eprintln!("nostalgirium ZX Spectrum {}", model.name());
+    eprintln!("nostalgirium ZX Spectrum emulator — booting the {}", model.name());
+    if !has_128 {
+        eprintln!("  (no roms/128.rom found: 128K mode unavailable)");
+    }
     eprintln!("  open http://{}/ in a browser (or connect a WebSocket client)", addr);
     if let Err(e) = ws::serve(&addr, broadcaster, inputs) {
         eprintln!("server error: {}", e);
