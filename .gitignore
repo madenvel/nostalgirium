@@ -13,3 +13,7 @@
 # Editor / OS cruft
 *.swp
 .DS_Store
+
+# Python bytecode (test-script imports generate it)
+__pycache__/
+*.pyc
