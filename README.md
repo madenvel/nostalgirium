@@ -63,6 +63,29 @@ audio can play), and you should see the white boot screen with
 > `file://` URL — the page connects to `ws://<same-host>/`, which is empty
 > under `file://`.
 
+### Native client (lower audio latency)
+
+[`clients/pygame_client.py`](clients/pygame_client.py) is a single-file
+native frontend: a pygame window (crisp integer-scaled pixels) plus
+sounddevice/PortAudio audio, with the WebSocket client side hand-rolled over
+a plain socket. Compared to a browser it roughly halves audio latency — the
+PCM goes straight into a PortAudio callback behind a 30 ms jitter buffer,
+with no browser output buffer, no click-to-start gesture, and no tab
+throttling. It runs anywhere Python does:
+
+```bash
+pip install pygame-ce sounddevice     # pygame-ce = pygame fork with wheels
+                                      # for new Pythons; plain pygame works
+                                      # too, as do distro packages (Fedora:
+                                      # dnf install python3-pygame python3-sounddevice)
+python3 clients/pygame_client.py                          # 127.0.0.1:8080
+python3 clients/pygame_client.py 192.168.1.5:9000 game.z80
+```
+
+**F3/F4** volume, **F5** reset, **F6** tape play/pause, **F7/F8** boot
+48K/128K, **F11** fullscreen — and drag & drop a `.sna`/`.z80`/`.tap` onto
+the window to load it. It reconnects automatically if the emulator restarts.
+
 ### The ROMs
 
 The ROMs are **not bundled** — they are copyright Amstrad plc, so you supply
