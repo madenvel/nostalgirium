@@ -23,8 +23,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl   # static, runs on any Linux
+          - target: x86_64-unknown-linux-musl    # static, runs on any x86_64 Linux
             os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl   # static, runs on any arm64 Linux (Debian, Pi OS…)
+            os: ubuntu-24.04-arm                  # native arm64 runner (free for public repos)
           - target: x86_64-pc-windows-msvc
             os: windows-latest
           - target: x86_64-apple-darwin          # Intel Macs
@@ -39,10 +41,10 @@ jobs:
         run: rustup target add ${{ matrix.target }}
 
       # The only build prerequisite anywhere: the musl libc/linker for the
-      # static Linux target. Every other target builds with just the toolchain
+      # static Linux targets. Every other target builds with just the toolchain
       # because the crate has zero dependencies.
       - name: Install musl tools
-        if: matrix.target == 'x86_64-unknown-linux-musl'
+        if: endsWith(matrix.target, '-linux-musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Build

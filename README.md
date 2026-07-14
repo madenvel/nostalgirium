@@ -47,8 +47,8 @@ served by the emulator itself, but any WebSocket client can drive it.
 
 ### Prebuilt binaries
 
-Each tagged release ships a self-contained server binary for Linux, Windows,
-macOS (Intel) and macOS (Apple Silicon) on the
+Each tagged release ships a self-contained server binary for Linux (x86_64
+and arm64), Windows, macOS (Intel) and macOS (Apple Silicon) on the
 [Releases page](https://github.com/madenvel/nostalgirium/releases). Download
 the archive for your OS, unpack it, supply the ROMs (see below), and run it —
 there is nothing else to install (the Linux build is statically linked). The
@@ -72,14 +72,13 @@ Bump `version` in `Cargo.toml`, then push a matching tag:
 git tag v0.1.0 && git push origin v0.1.0
 ```
 
-The workflow cross-builds all four targets, checks the tag matches
-`Cargo.toml`, and publishes a GitHub Release with the archives and a
-`SHA256SUMS` file. (Because the crate has zero dependencies, each target
-builds with just `cargo build`; the only extra prerequisite is `musl-tools`
-for the static Linux target.) A manual **Run workflow** dispatch dry-runs the
-build without releasing. ARM Linux (Raspberry Pi) isn't built yet — it needs
-a cross linker; add `aarch64-unknown-linux-musl` via
-[`cross`](https://github.com/cross-rs/cross) when wanted.
+The workflow builds all five targets, checks the tag matches `Cargo.toml`,
+and publishes a GitHub Release with the archives and a `SHA256SUMS` file.
+(Because the crate has zero dependencies, each target builds with just
+`cargo build`; the only extra prerequisite is `musl-tools` for the static
+Linux targets.) Both Linux targets build natively — arm64 on GitHub's native
+`ubuntu-24.04-arm` runner — so there is no cross-compilation. A manual **Run
+workflow** dispatch dry-runs the build without releasing.
 
 Then open **http://127.0.0.1:8080/** in a browser (Chrome/Firefox/Safari).
 Click the **CLICK TO START** overlay (browsers require a user gesture before
