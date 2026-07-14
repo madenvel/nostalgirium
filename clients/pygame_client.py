@@ -12,7 +12,8 @@ browser output buffer, no user-gesture gate, and no tab throttling.
     pip install pygame sounddevice
     python3 clients/pygame_client.py [host:port] [game.sna|.z80|.tap]
 
-Keys:  F3/F4  volume down/up        F5  reset        F6  tape play/pause
+Keys:  F1     toggle the on-screen key help
+       F3/F4  volume down/up        F5  reset        F6  tape play/pause
        F7/F8  boot as 48K/128K      F11 fullscreen   Esc leave fullscreen
 Everything else is sent to the Spectrum (Shift = CAPS, Ctrl = SYM SHIFT,
 arrows = cursor/Kempston, Right Alt = Kempston fire). Drag & drop a
@@ -351,7 +352,73 @@ def net_thread(state, audio, host, port, game):
 # UI loop
 # ---------------------------------------------------------------------------
 
-def draw(screen, font, state):
+# On-screen help. Each entry is (key, description); description None marks a
+# section heading, an empty pair a blank spacer. The Spectrum-key rows mirror
+# the host->matrix mapping in src/machine.rs host_key_matrix.
+HELP_LINES = [
+    ("Client controls", None),
+    ("F1", "toggle this help"),
+    ("F3 / F4", "volume down / up"),
+    ("F5", "reset the machine"),
+    ("F6", "tape play / pause"),
+    ("F7 / F8", "boot as 48K / 128K"),
+    ("F11 / Esc", "fullscreen on / off"),
+    ("drag & drop", "load .sna / .z80 / .tap"),
+    ("", None),
+    ("Spectrum keys", None),
+    ("Shift", "CAPS SHIFT"),
+    ("Ctrl", "SYM SHIFT"),
+    ("Arrows", "cursor keys / Kempston"),
+    ("Right Alt", "Kempston fire"),
+    ("Backspace", "DELETE"),
+]
+
+
+# On-screen text scales with the window so it stays as readable as the
+# integer-scaled video. Fonts are cached by pixel size (SysFont is not free).
+_FONT_CACHE = {}
+
+
+def ui_font(screen):
+    """A window-relative UI font: ~1/22 of the window height, bounded so it
+    stays legible on tiny windows and doesn't overwhelm huge ones."""
+    px = max(14, min(screen.get_height() // 22, 96))
+    font = _FONT_CACHE.get(px)
+    if font is None:
+        font = pygame.font.SysFont(None, px)
+        _FONT_CACHE[px] = font
+    return font
+
+
+def render_help(screen, font):
+    """Draw the key-assignment panel centred over the current frame. All
+    spacing derives from the font's line height, so the panel scales with it."""
+    lh = font.get_linesize()
+    pad, gap = lh, lh                                   # margin, key->desc gap
+    key_w = max((font.size(a)[0] for a, b in HELP_LINES if b is not None), default=0)
+    col2 = key_w + gap
+    content_w = max(
+        (font.size(a)[0] if b is None else col2 + font.size(b)[0])
+        for a, b in HELP_LINES)
+    panel_w, panel_h = content_w + 2 * pad, len(HELP_LINES) * lh + 2 * pad
+    sw, sh = screen.get_size()
+    x0, y0 = (sw - panel_w) // 2, (sh - panel_h) // 2
+    panel = pygame.Surface((panel_w, panel_h), pygame.SRCALPHA)
+    panel.fill((12, 14, 22, 224))                       # translucent backdrop
+    pygame.draw.rect(panel, (110, 120, 150), panel.get_rect(), width=max(1, lh // 16))
+    screen.blit(panel, (x0, y0))
+    x, y = x0 + pad, y0 + pad
+    for a, b in HELP_LINES:
+        if b is None:
+            if a:
+                screen.blit(font.render(a, True, (120, 205, 255)), (x, y))
+        else:
+            screen.blit(font.render(a, True, (255, 225, 120)), (x, y))
+            screen.blit(font.render(b, True, (225, 228, 235)), (x + col2, y))
+        y += lh
+
+
+def draw(screen, state, show_help=False, show_hint=False):
     with state.lock:
         cfg, frame, status = state.cfg, state.frame, state.status
         state.new_frame = False
@@ -364,16 +431,22 @@ def draw(screen, font, state):
         k = max(1, min(sw // w, sh // h))
         scaled = pygame.transform.scale(img.convert(screen), (w * k, h * k))
         screen.blit(scaled, ((sw - w * k) // 2, (sh - h * k) // 2))
+    font = ui_font(screen)
     if status != "ok":
         screen.blit(font.render(status, True, (255, 255, 255), (0, 0, 0)), (8, 8))
+    if show_help:
+        render_help(screen, font)
+    elif show_hint:
+        hint = font.render("F1  help", True, (140, 140, 150))
+        screen.blit(hint, (10, screen.get_height() - hint.get_height() - 8))
     pygame.display.flip()
 
 
 def main():
     ap = argparse.ArgumentParser(
         description="Native pygame/sounddevice frontend for nostalgirium.",
-        epilog="F3/F4 volume, F5 reset, F6 tape, F7/F8 48K/128K, F11 fullscreen; "
-               "drag & drop a game file to load it.")
+        epilog="F1 help, F3/F4 volume, F5 reset, F6 tape, F7/F8 48K/128K, "
+               "F11 fullscreen; drag & drop a game file to load it.")
     ap.add_argument("address", nargs="?", default="127.0.0.1:8080",
                     help="emulator host:port (default 127.0.0.1:8080)")
     ap.add_argument("game", nargs="?", help=".sna/.z80/.tap to load on connect")
@@ -397,17 +470,17 @@ def main():
     win_size = (320 * args.scale, 240 * args.scale)
     screen = pygame.display.set_mode(win_size, pygame.RESIZABLE)
     pygame.display.set_caption("nostalgirium")
-    font = pygame.font.SysFont(None, 24)
 
     state = State()
     audio = AudioPlayer()
     threading.Thread(target=net_thread, daemon=True,
                      args=(state, audio, host, port, args.game)).start()
 
-    fullscreen = False
+    fullscreen = show_help = False
     clock = pygame.time.Clock()
+    start_t = time.monotonic()
     last_draw = last_title = 0.0
-    fps_frames, fps_t = 0, time.monotonic()
+    fps_frames, fps_t = 0, start_t
 
     while state.running:
         for ev in pygame.event.get():
@@ -416,7 +489,9 @@ def main():
             elif ev.type == pygame.DROPFILE:
                 send_game(state, ev.file)
             elif ev.type == pygame.KEYDOWN:
-                if ev.key == pygame.K_F11 or (ev.key == pygame.K_ESCAPE and fullscreen):
+                if ev.key == pygame.K_F1:
+                    show_help = not show_help
+                elif ev.key == pygame.K_F11 or (ev.key == pygame.K_ESCAPE and fullscreen):
                     fullscreen = ev.key == pygame.K_F11 and not fullscreen
                     if fullscreen:
                         win_size = screen.get_size()
@@ -444,8 +519,11 @@ def main():
         now = time.monotonic()
         with state.lock:
             dirty = state.new_frame
-        if dirty or now - last_draw > 0.1:
-            draw(screen, font, state)
+        show_hint = not show_help and now - start_t < 6.0
+        # Redraw on a new frame, on a slow-poll heartbeat, or while the
+        # startup hint is still counting down (it must repaint to disappear).
+        if dirty or now - last_draw > 0.1 or show_hint:
+            draw(screen, state, show_help, show_hint)
             last_draw = now
 
         if now - last_title > 1.0:

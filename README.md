@@ -82,9 +82,11 @@ python3 clients/pygame_client.py                          # 127.0.0.1:8080
 python3 clients/pygame_client.py 192.168.1.5:9000 game.z80
 ```
 
-**F3/F4** volume, **F5** reset, **F6** tape play/pause, **F7/F8** boot
-48K/128K, **F11** fullscreen — and drag & drop a `.sna`/`.z80`/`.tap` onto
-the window to load it. It reconnects automatically if the emulator restarts.
+**F1** shows an on-screen list of every shortcut and key mapping (also
+hinted briefly at startup). **F3/F4** volume, **F5** reset, **F6** tape
+play/pause, **F7/F8** boot 48K/128K, **F11** fullscreen — and drag & drop a
+`.sna`/`.z80`/`.tap` onto the window to load it. It reconnects automatically
+if the emulator restarts.
 
 ### The ROMs
 
